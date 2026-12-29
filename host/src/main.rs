@@ -1,10 +1,11 @@
-#[allow(dead_code)] // used by the screen stream, which comes next
 mod capture;
 mod desktop;
+mod encode;
 mod input;
 mod local;
 mod net;
 mod power;
+mod screen;
 mod service;
 mod setup;
 mod store;

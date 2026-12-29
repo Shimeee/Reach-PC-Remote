@@ -1,0 +1,326 @@
+//! Streams the screen to one phone: capture, encode, and hold back when the
+//! network is slower than the picture, so what the phone shows is never old.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::mpsc::{channel, Receiver, Sender};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+use crate::capture::{Capturer, Change, Picture, Pointer};
+use crate::desktop::InputDesktop;
+use crate::encode::{Encoder, Packet};
+use crate::net::{frame, json_frame, LOG};
+use crate::util::log;
+
+const KIND_VIDEO: u8 = 10;
+const KIND_POINTER: u8 = 11;
+const KIND_SHAPE: u8 = 12;
+/// Frames on their way that the phone has not confirmed yet.
+const IN_FLIGHT: u32 = 5;
+/// After the screen stops changing, the last picture is sent a few more times:
+/// each pass sharpens what was rushed while it moved.
+const POLISH: u32 = 10;
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Options {
+    /// Highest picture height to send; the shape of the screen is kept.
+    height: u32,
+    fps: u32,
+    kbps: u32,
+}
+
+/// The connection's side of a running stream. Dropping it ends the stream.
+pub struct Link {
+    state: Arc<State>,
+    out: Sender<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct State {
+    stop: AtomicBool,
+    key: AtomicBool,
+    acked: AtomicU32,
+    /// When each unconfirmed frame was sent, and how long confirming took lately.
+    sent: Mutex<VecDeque<(u32, Instant)>>,
+    trip_us: AtomicU32,
+}
+
+impl Link {
+    pub fn ack(&self, seq: u32) {
+        let mut sent = self.state.sent.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(s, at)) = sent.front() {
+            if s > seq {
+                break;
+            }
+            sent.pop_front();
+            if s == seq {
+                self.state.trip_us.store(at.elapsed().as_micros().min(10_000_000) as u32, SeqCst);
+            }
+        }
+        self.state.acked.fetch_max(seq, SeqCst);
+    }
+    pub fn want_key(&self) {
+        self.state.key.store(true, SeqCst);
+    }
+    pub fn pong(&self) {
+        let _ = self.out.try_send(json_frame(&json!({"t": "pong"})));
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.state.stop.store(true, SeqCst);
+    }
+}
+
+pub fn start(o: Options, dev: bool) -> (Link, Receiver<Vec<u8>>) {
+    let o = Options { height: o.height.clamp(240, 2160), fps: o.fps.clamp(5, 60), kbps: o.kbps.clamp(300, 50_000) };
+    let state = Arc::new(State::default());
+    let (tx, rx) = channel(32);
+    let link = Link { state: state.clone(), out: tx.clone() };
+    std::thread::spawn(move || {
+        unsafe { timeBeginPeriod(1) };
+        let mut job = Job { o, dev, state, tx, seq: 0, kbps: o.kbps };
+        let mut waiting = false;
+        while !job.over() {
+            // Every try gets a new thread: one that follows the desktop to the
+            // sign-in screen must not own any windows yet.
+            let r = std::thread::scope(|s| s.spawn(|| job.run(&mut waiting)).join());
+            let why = match r {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(_) => "the screen thread crashed".into(),
+            };
+            if job.over() {
+                break;
+            }
+            // Switching desktops looks like an error once; report only lasting ones.
+            if waiting {
+                std::thread::sleep(Duration::from_millis(400));
+            } else {
+                waiting = true;
+                log(LOG, &format!("screen restarts: {why}"));
+                let _ = job.tx.blocking_send(json_frame(&json!({"t": "screen", "state": "waiting"})));
+            }
+        }
+        unsafe { timeEndPeriod(1) };
+    });
+    (link, rx)
+}
+
+struct Job {
+    o: Options,
+    dev: bool,
+    state: Arc<State>,
+    tx: Sender<Vec<u8>>,
+    seq: u32,
+    kbps: u32,
+}
+
+enum Source {
+    Real(Capturer),
+    Test { picture: Picture, pixels: Vec<u8>, tick: u32 },
+}
+
+impl Source {
+    fn picture(&self) -> &Picture {
+        match self {
+            Source::Real(c) => &c.picture,
+            Source::Test { picture, .. } => picture,
+        }
+    }
+    fn poll(&mut self, ms: u32) -> Result<Change> {
+        match self {
+            Source::Real(c) => c.poll(ms),
+            Source::Test { picture, pixels, tick } => {
+                std::thread::sleep(Duration::from_millis(ms.min(15) as u64));
+                let old = *tick;
+                *tick += 1;
+                test_picture(pixels, picture.width as usize, old, *tick);
+                picture.paint(pixels);
+                let t = *tick as i32;
+                let pointer = Some(Pointer { x: 200 + t % 600, y: 900, visible: true });
+                let shape = (t == 1).then(|| crate::capture::Shape {
+                    width: 24,
+                    height: 24,
+                    rgba: [255, 0, 255, 255].repeat(24 * 24),
+                });
+                Ok(Change { picture: true, pointer, shape })
+            }
+        }
+    }
+}
+
+/// Red, green, blue, white and black bars, a grey ramp, fine lines, a moving box.
+fn test_picture(px: &mut [u8], w: usize, old: u32, now: u32) {
+    let h = px.len() / 4 / w;
+    let set = |px: &mut [u8], x: usize, y: usize, c: [u8; 3]| {
+        px[(y * w + x) * 4..][..4].copy_from_slice(&[c[2], c[1], c[0], 255]);
+    };
+    let back = |x: usize, y: usize| -> [u8; 3] {
+        if y < h / 3 {
+            [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0]][x * 5 / w]
+        } else if y < h / 2 {
+            [(x * 256 / w) as u8; 3]
+        } else if y < h * 5 / 8 {
+            [if x % 4 < 2 { 230 } else { 30 }; 3]
+        } else {
+            [40, 44, 52]
+        }
+    };
+    if now == 1 {
+        for y in 0..h {
+            for x in 0..w {
+                set(px, x, y, back(x, y));
+            }
+        }
+    }
+    for (t, on) in [(old, false), (now, true)] {
+        let bx = (t as usize * 12) % (w - 160);
+        for y in h * 3 / 4..h * 3 / 4 + 160 {
+            for x in bx..bx + 160 {
+                set(px, x, y, if on { [255, 160, 0] } else { back(x, y) });
+            }
+        }
+    }
+}
+
+impl Job {
+    fn over(&self) -> bool {
+        self.state.stop.load(SeqCst) || self.tx.is_closed()
+    }
+
+    fn run(&mut self, waiting: &mut bool) -> Result<()> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        // Leaked on purpose: this thread ends attached to it.
+        let desk = if self.dev { None } else { Some(InputDesktop::attach()?) };
+        let mut source = if self.dev {
+            let picture = Picture::blank()?;
+            let pixels = vec![0; (picture.width * picture.height * 4) as usize];
+            Source::Test { picture, pixels, tick: 0 }
+        } else {
+            Source::Real(Capturer::new()?)
+        };
+        let (sw, sh) = (source.picture().width, source.picture().height);
+        let h = self.o.height.min(sh) & !1;
+        let w = (sw * h / sh) & !1;
+        let mut enc = Encoder::new(source.picture(), (w, h), self.o.fps, self.kbps).context("encoder")?;
+        log(LOG, &format!("screen {sw}x{sh} as {w}x{h}, {} fps, {} kbps, {}", self.o.fps, self.kbps, enc.name));
+        self.tx.blocking_send(json_frame(&json!({
+            "t": "screen", "state": "on", "sw": sw, "sh": sh, "w": w, "h": h
+        })))?;
+        *waiting = false;
+
+        let step = Duration::from_micros(1_000_000 / self.o.fps as u64);
+        let mut next = Instant::now();
+        let mut key = true;
+        let mut dirty = false;
+        let mut polish = 0;
+        let mut pointer = (Pointer::default(), false, Instant::now());
+        let mut pace = Pace::new();
+        let mut seen = false;
+        loop {
+            if self.over() {
+                return Ok(());
+            }
+            let left = next.saturating_duration_since(Instant::now()).as_millis() as u32;
+            let busy = dirty || polish > 0 || pointer.1;
+            let c = source.poll(if busy { left.clamp(1, 8) } else { 50 })?;
+            if c.picture {
+                dirty = true;
+                seen = true;
+            }
+            if let Some(s) = c.shape {
+                let head = [s.width.to_be_bytes(), s.height.to_be_bytes()].concat();
+                self.tx.blocking_send(frame(KIND_SHAPE, &[&head, &s.rgba]))?;
+            }
+            if let Some(p) = c.pointer {
+                pointer.1 |= p != pointer.0;
+                pointer.0 = p;
+            }
+            // Lost ones do not matter, the next position replaces them.
+            if pointer.1 && pointer.2.elapsed() > Duration::from_millis(8) {
+                let p = pointer.0;
+                let b = [(p.x as i16).to_be_bytes(), (p.y as i16).to_be_bytes()].concat();
+                if self.tx.try_send(frame(KIND_POINTER, &[&b, &[p.visible as u8]])).is_ok() {
+                    pointer.1 = false;
+                    pointer.2 = Instant::now();
+                }
+            }
+            if self.state.key.swap(false, SeqCst) {
+                key = true;
+            }
+            // Before the first real picture there would only be black to send.
+            if !seen || !(dirty || key || polish > 0) || Instant::now() < next {
+                continue;
+            }
+            if self.seq - self.state.acked.load(SeqCst) >= IN_FLIGHT {
+                pace.held = true;
+                continue;
+            }
+            let fresh = dirty;
+            for p in enc.encode(source.picture(), key)? {
+                self.send(p)?;
+            }
+            polish = if fresh { POLISH } else { polish.saturating_sub(1) };
+            dirty = false;
+            key = false;
+            // Behind schedule: go on from now instead of rushing to catch up.
+            next = (next + if fresh { step } else { step * 3 }).max(Instant::now());
+            if let Some(kbps) = pace.adjust(self.kbps, self.o.kbps, self.state.trip_us.load(SeqCst)) {
+                self.kbps = kbps;
+                enc.set_kbps(kbps);
+            }
+            let _ = &desk;
+        }
+    }
+
+    fn send(&mut self, p: Packet) -> Result<()> {
+        self.seq += 1;
+        self.state.sent.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.seq, Instant::now()));
+        let f = frame(KIND_VIDEO, &[&[p.key as u8], &self.seq.to_be_bytes(), &p.data]);
+        self.tx.blocking_send(f).context("the phone left")
+    }
+}
+
+/// Lowers the bitrate when the network cannot keep up, raises it again slowly.
+struct Pace {
+    held: bool,
+    since: Instant,
+    good: u32,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Pace { held: false, since: Instant::now(), good: 0 }
+    }
+
+    fn adjust(&mut self, now: u32, most: u32, trip_us: u32) -> Option<u32> {
+        if self.since.elapsed() < Duration::from_millis(500) {
+            return None;
+        }
+        self.since = Instant::now();
+        let slow = std::mem::take(&mut self.held) && trip_us > 60_000;
+        let want = if slow {
+            self.good = 0;
+            (now * 7 / 10).max(300)
+        } else {
+            self.good += 1;
+            if self.good < 6 {
+                return None;
+            }
+            self.good = 0;
+            (now * 5 / 4).min(most)
+        };
+        (want != now).then_some(want)
+    }
+}

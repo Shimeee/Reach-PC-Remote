@@ -21,7 +21,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::input::{self, Button, Event, Mod};
 use crate::store::{self, Store};
 use crate::util::{exe_dir, log};
-use crate::{local, power};
+use crate::{local, power, screen};
 
 pub const PORT: u16 = 47820;
 pub const LOG: &str = "agent.log";
@@ -29,6 +29,8 @@ const PAIRING_TIME: Duration = Duration::from_secs(180);
 const KIND_JSON: u8 = 1;
 const KIND_MOVE: u8 = 2;
 const KIND_SCROLL: u8 = 3;
+const KIND_PLACE: u8 = 4;
+const KIND_ACK: u8 = 13;
 
 pub struct Mode {
     dir: PathBuf,
@@ -131,7 +133,12 @@ async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) ->
             let hello = timeout(Duration::from_secs(10), greet(tcp, &tls, &shared)).await;
             drop(slot);
             match hello {
-                Ok(Ok(Some((stream, id)))) => {
+                Ok(Ok(Some((stream, id, Role::Screen(o))))) => {
+                    if let Err(e) = show_screen(stream, &id, o, &shared).await {
+                        log(LOG, &format!("{from} screen: {e:#}"));
+                    }
+                }
+                Ok(Ok(Some((stream, id, Role::Control)))) => {
                     lock(&shared.connected).push(id.clone());
                     let _ = shared.awake.send(true);
                     let end = session(stream, &id, &shared).await;
@@ -156,9 +163,16 @@ async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) ->
 
 type Stream = tokio_rustls::server::TlsStream<TcpStream>;
 
+/// A phone opens one connection to control and, when it shows the screen, another
+/// for that, so a big picture never delays a click.
+enum Role {
+    Control,
+    Screen(screen::Options),
+}
+
 /// Returns the stream once the phone proved who it is; None after pairing,
 /// because the phone then connects again with its new key.
-async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(Stream, String)>> {
+async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(Stream, String, Role)>> {
     tcp.set_nodelay(true)?;
     let mut stream = tls.accept(tcp).await?;
     let (kind, body) = read_frame(&mut stream, 4096).await?;
@@ -188,7 +202,12 @@ async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(
             let known = lock(&s.store).check(field("id"), field("key")).map(|p| p.id.clone());
             if let Some(id) = known {
                 send_json(&mut stream, &json!({"t": "welcome", "pc": pc_info(s)})).await?;
-                return Ok(Some((stream, id)));
+                let role = if field("role") == "screen" {
+                    Role::Screen(serde_json::from_value(m["screen"].clone())?)
+                } else {
+                    Role::Control
+                };
+                return Ok(Some((stream, id, role)));
             }
             json!({"t": "denied", "why": "unknown"})
         }
@@ -237,6 +256,9 @@ async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
             (KIND_MOVE, &[a, b, c, d]) => {
                 let _ = s.input.send(Event::Move(i16::from_be_bytes([a, b]), i16::from_be_bytes([c, d])));
             }
+            (KIND_PLACE, &[a, b, c, d]) => {
+                let _ = s.input.send(Event::Place(u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
+            }
             (KIND_SCROLL, &[a, b, c, d]) => {
                 let _ = s.input.send(Event::Scroll(i16::from_be_bytes([a, b]), i16::from_be_bytes([c, d])));
             }
@@ -252,6 +274,57 @@ async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
             }
             _ => bail!("bad message kind {kind}"),
         }
+    }
+}
+
+async fn show_screen(stream: Stream, id: &str, o: screen::Options, s: &Shared) -> Result<()> {
+    let mut removed = s.removed.subscribe();
+    if !lock(&s.store).phones.iter().any(|p| p.id == id) {
+        return Ok(());
+    }
+    // A monitor that went to sleep only wakes up for real input.
+    if !s.mode.dev {
+        let _ = s.input.send(Event::Move(1, 0));
+        let _ = s.input.send(Event::Move(-1, 0));
+    }
+    let (mut from, mut to) = tokio::io::split(stream);
+    let (link, mut out) = screen::start(o, s.mode.dev);
+    let send = async {
+        while let Some(frame) = out.recv().await {
+            // Flushed one by one: a frame waiting in a buffer is a late frame.
+            timeout(Duration::from_secs(10), async {
+                to.write_all(&frame).await?;
+                to.flush().await
+            })
+            .await??;
+        }
+        Ok(())
+    };
+    let receive = async {
+        loop {
+            let (kind, body) = timeout(Duration::from_secs(20), read_frame(&mut from, 4096)).await??;
+            match (kind, &body[..]) {
+                (KIND_ACK, &[a, b, c, d]) => link.ack(u32::from_be_bytes([a, b, c, d])),
+                (KIND_JSON, body) => {
+                    let m: Value = serde_json::from_slice(body)?;
+                    match m["t"].as_str() {
+                        Some("ping") => link.pong(),
+                        Some("key") => link.want_key(),
+                        _ => {}
+                    }
+                }
+                _ => bail!("bad message kind {kind}"),
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let gone = async { while removed.recv().await.is_ok_and(|g| g != id) {} };
+    let end = tokio::select! { r = send => r, r = receive => r, _ = gone => Ok(()) };
+    match end {
+        // Hanging up is how the phone ends the stream.
+        Err(e) if e.is::<std::io::Error>() => Ok(()),
+        r => r,
     }
 }
 
@@ -299,13 +372,21 @@ async fn read_frame(r: &mut (impl AsyncRead + Unpin), max: usize) -> Result<(u8,
     Ok((kind, buf))
 }
 
+pub fn frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let n: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out = Vec::with_capacity(n + 5);
+    out.extend((n as u32 + 1).to_be_bytes());
+    out.push(kind);
+    parts.iter().for_each(|p| out.extend(*p));
+    out
+}
+
+pub fn json_frame(v: &Value) -> Vec<u8> {
+    frame(KIND_JSON, &[v.to_string().as_bytes()])
+}
+
 async fn send_json(w: &mut (impl AsyncWrite + Unpin), v: &Value) -> Result<()> {
-    let body = serde_json::to_vec(v)?;
-    let mut out = Vec::with_capacity(body.len() + 5);
-    out.extend((body.len() as u32 + 1).to_be_bytes());
-    out.push(KIND_JSON);
-    out.extend(body);
-    w.write_all(&out).await?;
+    w.write_all(&json_frame(v)).await?;
     w.flush().await?;
     Ok(())
 }

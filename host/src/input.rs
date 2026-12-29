@@ -31,6 +31,8 @@ pub enum Mod {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Move(i16, i16),
+    /// A place on the main monitor; 0 to 65535 is one edge to the other.
+    Place(u16, u16),
     /// Vertical and horizontal wheel, 120 per notch.
     Scroll(i16, i16),
     Button(Button, bool),
@@ -112,6 +114,9 @@ fn send(inputs: &[INPUT]) -> bool {
 fn build(e: &Event) -> Vec<INPUT> {
     match e {
         Event::Move(dx, dy) => vec![mouse(*dx as i32, *dy as i32, 0, MOUSEEVENTF_MOVE)],
+        Event::Place(x, y) => {
+            vec![mouse(*x as i32, *y as i32, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)]
+        }
         Event::Scroll(v, h) => {
             let mut out = Vec::new();
             if *v != 0 {
