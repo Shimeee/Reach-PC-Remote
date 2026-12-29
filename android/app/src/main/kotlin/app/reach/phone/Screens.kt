@@ -341,7 +341,7 @@ private fun TimerDialog(close: () -> Unit, start: (String, Int, Boolean) -> Unit
                     Choice("Sleep", sleep) { action = "sleep" }
                 }
                 FlowRow(Modifier.padding(top = 16.dp), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(6.dp)) {
-                    listOf(15, 30, 45, 60, 90, 120, 180).forEach { m ->
+                    listOf(5, 15, 30, 45, 60, 90, 120, 180).forEach { m ->
                         Choice(if (m < 60 || m % 60 != 0) "$m min" else "${m / 60} h", m == minutes) { minutes = m }
                     }
                 }

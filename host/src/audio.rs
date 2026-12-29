@@ -1,16 +1,20 @@
 //! What the PC is playing, as plain 16-bit stereo at 48 kHz (1.5 Mbit/s), and
 //! the PC's own volume.
 
+use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{channel, error::TrySendError, Receiver, Sender};
+use windows::core::{implement, Interface, Ref, HRESULT};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Variant::VT_BLOB;
 
 use crate::net::{frame, LOG};
 use crate::util::log;
@@ -98,24 +102,88 @@ fn format() -> WAVEFORMATEX {
     }
 }
 
-fn listen(tx: &Sender<Vec<u8>>) -> Result<()> {
+fn begin(c: &IAudioClient) -> Result<()> {
+    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    // 200 ms
+    Ok(unsafe { c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format(), None) }?)
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Ready(std::sync::mpsc::Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// The sound of every program except `quiet`, taken before the PC's own volume is
+/// applied: the PC can be muted while the phone plays on. What the speakers get,
+/// which is the older way to listen, falls silent with them.
+fn programs(quiet: u32) -> Result<IAudioClient> {
     unsafe {
-        let device = speakers()?;
-        let mine = id(&device)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            2_000_000, // 200 ms
-            0,
-            &format(),
-            None,
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut want = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: quiet,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        // Points at `want`, so it must not be cleaned up like one that owns its data.
+        let mut p = ManuallyDrop::new(PROPVARIANT::default());
+        let inner = &mut *p.Anonymous.Anonymous;
+        inner.vt = VT_BLOB;
+        inner.Anonymous.blob =
+            BLOB { cbSize: size_of_val(&want) as u32, pBlobData: &mut want as *mut _ as *mut u8 };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done: IActivateAudioInterfaceCompletionHandler = Ready(tx).into();
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*p),
+            &done,
         )?;
+        rx.recv_timeout(Duration::from_secs(3)).context("Windows did not answer")?;
+        let (mut result, mut client) = (HRESULT(0), None);
+        op.GetActivateResult(&mut result, &mut client)?;
+        result.ok()?;
+        let client: IAudioClient = client.context("no audio client")?.cast()?;
+        begin(&client)?;
+        Ok(client)
+    }
+}
+
+fn output(d: &IMMDevice) -> Result<IAudioClient> {
+    let c: IAudioClient = unsafe { d.Activate(CLSCTX_ALL, None)? };
+    begin(&c)?;
+    Ok(c)
+}
+
+fn listen(tx: &Sender<Vec<u8>>) -> Result<()> {
+    match programs(std::process::id()) {
+        Ok(c) => {
+            log(LOG, "sound: listening to the programs");
+            hear(tx, c, None)
+        }
+        Err(e) => {
+            log(LOG, &format!("sound: listening to the speakers, because {e:#}"));
+            let d = speakers()?;
+            hear(tx, output(&d)?, Some(id(&d)?))
+        }
+    }
+}
+
+/// With a device id, returns when Windows starts to use another device.
+fn hear(tx: &Sender<Vec<u8>>, client: IAudioClient, mine: Option<String>) -> Result<()> {
+    unsafe {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
-        log(LOG, "sound: listening");
         let mut out = Cutter { tx, rest: Vec::new(), silent: 0 };
         let mut looked = Instant::now();
         while !tx.is_closed() {
@@ -133,7 +201,7 @@ fn listen(tx: &Sender<Vec<u8>>) -> Result<()> {
             }
             if looked.elapsed() > Duration::from_secs(1) {
                 looked = Instant::now();
-                if id(&speakers()?)? != mine {
+                if mine.is_some() && mine != Some(id(&speakers()?)?) {
                     break;
                 }
             }
@@ -196,37 +264,64 @@ mod tests {
         assert_eq!(n, 101);
     }
 
-    /// Plays a tone about 70 dB below full on the real speakers, far too quiet to
-    /// hear, and checks that listening works. Nothing that is heard is kept.
+    /// Plays a tone of 12 kHz about 70 dB below full on the real speakers, which
+    /// nobody hears, and listens in both ways. Nothing that is heard is kept.
     /// Only when asked: cargo test -- --ignored
     #[test]
     #[ignore]
     fn the_real_speakers_can_be_heard() {
+        const HZ: f32 = 12_000.0; // 120 whole waves in a chunk
         unsafe {
             let client: IAudioClient = speakers().unwrap().Activate(CLSCTX_ALL, None).unwrap();
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 20_000_000, 0, &format(), None).unwrap();
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 30_000_000, 0, &format(), None).unwrap();
             let render: IAudioRenderClient = client.GetService().unwrap();
             let size = client.GetBufferSize().unwrap();
             let p = render.GetBuffer(size).unwrap() as *mut i16;
             for i in 0..size as usize {
-                let v = ((i as f32 * 440.0 / RATE as f32 * std::f32::consts::TAU).sin() * 10.0) as i16;
+                let v = ((i as f32 * HZ / RATE as f32 * std::f32::consts::TAU).sin() * 10.0).round() as i16;
                 *p.add(i * 2) = v;
                 *p.add(i * 2 + 1) = v;
             }
             render.ReleaseBuffer(size, 0).unwrap();
-            let mut rx = start(false);
-            std::thread::sleep(Duration::from_millis(300));
             client.Start().unwrap();
-            std::thread::sleep(Duration::from_millis(1500));
-            let (mut n, mut loud) = (0, 0);
-            while let Ok(f) = rx.try_recv() {
-                n += 1;
-                loud += f[5..].iter().any(|b| *b != 0) as u32;
-            }
-            println!("chunks={n} with sound={loud}");
-            println!("volume can be read: {}", volume(None, None, false).is_ok());
-            assert!(loud >= 25); // the queue holds 30
+
+            // How loud the tone is in the typical chunk, whatever else is playing.
+            let loudness = |open: Box<dyn Fn() -> IAudioClient + Send>| {
+                let (tx, mut rx) = channel(300);
+                let t = std::thread::spawn(move || hear(&tx, open(), None).unwrap());
+                std::thread::sleep(Duration::from_millis(1200));
+                let mut each = Vec::new();
+                while let Ok(f) = rx.try_recv() {
+                    let (mut re, mut im) = (0f64, 0f64);
+                    for (n, x) in f[5..].chunks(4).enumerate() {
+                        let a = (n as f64 * HZ as f64 / RATE as f64).fract() * std::f64::consts::TAU;
+                        let v = i16::from_le_bytes([x[0], x[1]]) as f64;
+                        re += v * a.cos();
+                        im += v * a.sin();
+                    }
+                    each.push(2.0 * re.hypot(im) / 480.0);
+                }
+                drop(rx);
+                t.join().unwrap();
+                each.sort_by(f64::total_cmp);
+                each[each.len() / 2]
+            };
+            let after = loudness(Box::new(|| output(&speakers().unwrap()).unwrap()));
+            // This test plays the tone itself, so another program is left out.
+            let mut other = std::process::Command::new("ping")
+                .args(["-n", "9", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let quiet = other.id();
+            let before = loudness(Box::new(move || programs(quiet).unwrap()));
+            let _ = other.kill();
+            println!(
+                "played at 10: {after:.1} from the speakers, {before:.1} from the programs, {}",
+                volume(None, None, false).unwrap()
+            );
+            assert!((8.0..12.0).contains(&before));
         }
     }
 }

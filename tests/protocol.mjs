@@ -50,6 +50,8 @@ main(async () => {
   check('and it can be cancelled', !(await c.next()).a);
   c.send(js({ t: 'timer', a: 'sleep', secs: 1 })); await c.next(); await sleep(2300);
   check('a timer goes off once', out.split('timer Sleep').length === 2);
+  c.send(js({ t: 'ping' }));
+  check('and the phone hears that it is over', JSON.stringify((await c.next()).timer) === '{"t":"timer"}');
   const t0 = performance.now(); c.send(js({ t: 'ping' })); await c.next();
   console.log(`      ping ${(performance.now() - t0).toFixed(1)} ms`);
   await sleep(100);

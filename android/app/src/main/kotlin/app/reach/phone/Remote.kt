@@ -18,6 +18,8 @@ enum class Link { Off, Trying, Waking, On }
 
 /** The PC shuts down or sleeps at [at], on this phone's clock since it started. */
 data class Planned(val action: String, val at: Long) {
+    /** Its moment has come, or passed less than a minute ago. */
+    fun isUp(now: Long) = now in at - 5_000..at + 60_000
     fun minutes(now: Long) = ((at - now + 59_999) / 60_000).coerceAtLeast(0)
 }
 
@@ -60,6 +62,8 @@ class Remote(private val app: Application) {
     private var volumeAt = 0L
     var planned by mutableStateOf<Planned?>(null)
         private set
+    /** The last one, because the PC may report it done just before it goes. */
+    private var latest: Planned? = null
     /** A restart or shutdown Windows only allows by force, waiting for a yes. */
     var force by mutableStateOf<String?>(null)
     private var asked = ""
@@ -194,6 +198,14 @@ class Remote(private val app: Application) {
             else "Another device answered at your PC's address."
             return
         }
+        val done = latest?.takeIf { link == Link.On && it.isUp(now()) }
+        if (done != null) {
+            // The timer was up. Calling it again could wake a PC that just fell asleep.
+            latest = null
+            disconnect()
+            notice = if (done.action == "sleep") "The PC went to sleep by its timer." else "The PC shut down by its timer."
+            return
+        }
         if (link == Link.On) {
             // A short network drop: come back by itself.
             link = Link.Trying
@@ -218,6 +230,7 @@ class Remote(private val app: Application) {
         }
         when (m.optString("t")) {
             "timer" -> plan(m)
+            "pong" -> m.optJSONObject("timer")?.let(::plan)
             // While a finger is on the slider, the finger is right.
             "volume" -> if (now() - volumeAt > 700) {
                 volume = m.optDouble("v").toFloat()
@@ -319,13 +332,16 @@ class Remote(private val app: Application) {
 
     private fun plan(m: JSONObject?) {
         val a = m?.optString("a").orEmpty()
-        planned = if (a.isEmpty()) null else Planned(a, now() + m!!.optLong("left") * 1000)
+        planned = if (a.isEmpty()) null else Planned(a, now() + m!!.optLong("left") * 1000).also { latest = it }
     }
 
     fun startTimer(action: String, minutes: Int, forced: Boolean) =
         send(JSONObject().put("t", "timer").put("a", action).put("secs", minutes * 60).put("force", forced))
 
-    fun cancelTimer() = send(JSONObject().put("t", "timer"))
+    fun cancelTimer() {
+        latest = null
+        send(JSONObject().put("t", "timer"))
+    }
 
     // ---- actions ----
 

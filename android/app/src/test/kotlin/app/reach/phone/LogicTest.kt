@@ -190,5 +190,7 @@ class LogicTest {
         assertEquals(60, Planned("sleep", 3_600_000).minutes(1_000))
         assertEquals(1, Planned("sleep", 60_000).minutes(59_000))
         assertEquals(0, Planned("sleep", 1_000).minutes(9_000))
+        val p = Planned("sleep", 100_000)
+        assertEquals(listOf(false, true, true, false), listOf(90_000L, 96_000L, 150_000L, 170_000L).map(p::isUp))
     }
 }

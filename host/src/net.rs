@@ -386,7 +386,8 @@ async fn watch_timer(s: Arc<Shared>) {
 
 fn handle(m: Msg, s: &Shared) -> Option<Value> {
     let event = match m {
-        Msg::Ping => return Some(json!({"t": "pong"})),
+        // The phone also learns here that a timer went off or came to nothing.
+        Msg::Ping => return Some(json!({"t": "pong", "timer": s.timers.info()})),
         Msg::Button { b, down } => Event::Button(b, down),
         Msg::Text { s } => Event::Text(s),
         Msg::Key { k, mods } => match input::key_by_name(&k) {
