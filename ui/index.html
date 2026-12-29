@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reach</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1 id="name">Reach</h1>
+  <p id="state" role="status"></p>
+</header>
+
+<main>
+  <section id="none" hidden>
+    <h2>Control this PC from your phone</h2>
+    <p>Reach runs as a Windows service, so your phone also works at the sign-in screen. Windows asks for your approval once.</p>
+    <button class="primary" data-do="setup">Set up this PC</button>
+  </section>
+
+  <section id="off" hidden>
+    <h2>Reach is not answering</h2>
+    <p>It may still be starting. If this stays, set it up again; your paired phones are kept.</p>
+    <button class="primary" data-do="setup">Set up again</button>
+  </section>
+
+  <section id="pairing" hidden>
+    <svg id="qr" role="img" aria-label="Pairing code"></svg>
+    <h2>Scan this with the Reach app</h2>
+    <p>Works for one phone, for <b id="left"></b> more.</p>
+    <button data-do="copy">Copy the code as text</button>
+  </section>
+
+  <section id="on" hidden>
+    <p id="outdated" hidden>An older version is still running. <button class="link" data-do="setup">Update it</button></p>
+    <h2>Paired phones</h2>
+    <ul id="phones"></ul>
+    <p id="empty">No phones yet.</p>
+    <button class="primary" data-do="pair">Pair a phone</button>
+  </section>
+  <p id="error" role="alert"></p>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

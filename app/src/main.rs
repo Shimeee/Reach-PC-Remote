@@ -1,0 +1,164 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! The window and tray icon. It holds no secrets and has no special rights: it
+//! asks the service through a pipe, and asks Windows for admin when needed.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+fn main() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![status, setup, pair, remove])
+        .setup(|app| {
+            let open = MenuItem::with_id(app, "open", "Open Reach", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().cloned().ok_or("no icon")?)
+                .tooltip("Reach")
+                .menu(&Menu::with_items(app, &[&open, &quit])?)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, e| match e.id.as_ref() {
+                    "open" => show(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, e| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = e
+                    {
+                        show(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            show(app.handle());
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            // Closing the window leaves the tray icon; Quit is in its menu.
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = w.hide();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("Reach could not start");
+}
+
+fn show(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return;
+    }
+    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Reach")
+        .inner_size(420.0, 640.0)
+        .min_inner_size(380.0, 560.0)
+        .center()
+        .build();
+}
+
+fn program_files() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or("C:\\Program Files".into()))
+        .join("Reach\\reach-host.exe")
+}
+
+fn ask(msg: Value) -> Result<Value, String> {
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\reach-host")
+        .map_err(|_| "off".to_string())?;
+    f.write_all(format!("{msg}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(&f).read_line(&mut line).map_err(|e| e.to_string())?;
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
+/// `state`: "none" (not set up), "off" (set up, not answering) or "on".
+#[tauri::command(async)]
+fn status() -> Value {
+    match ask(json!({"cmd": "status"})) {
+        Ok(mut v) => {
+            if let Some(code) = v["pairing"]["code"].as_str() {
+                v["pairing"]["qr"] = qr(code).into();
+            }
+            v["state"] = "on".into();
+            v["outdated"] = (v["version"] != env!("CARGO_PKG_VERSION")).into();
+            v
+        }
+        Err(_) => json!({"state": if program_files().exists() { "off" } else { "none" }}),
+    }
+}
+
+/// The QR code as one SVG path, drawn by the page in its own colors.
+fn qr(text: &str) -> Value {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L) else {
+        return Value::Null;
+    };
+    let w = code.width();
+    let mut d = String::new();
+    for (i, c) in code.to_colors().iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            d += &format!("M{} {}h1v1h-1z", i % w, i / w);
+        }
+    }
+    json!({"size": w, "path": d})
+}
+
+#[tauri::command(async)]
+fn setup() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("reach-host.exe");
+    if !exe.exists() {
+        return Err("reach-host.exe is missing next to Reach.exe".into());
+    }
+    elevated(&exe, "install")
+}
+
+#[tauri::command(async)]
+fn pair() -> Result<(), String> {
+    elevated(&program_files(), "pair")
+}
+
+#[tauri::command(async)]
+fn remove(id: String) -> Result<(), String> {
+    ask(json!({"cmd": "remove", "id": id})).map(|_| ())
+}
+
+fn elevated(exe: &std::path::Path, args: &str) -> Result<(), String> {
+    unsafe {
+        let (file, args, verb) = (HSTRING::from(exe), HSTRING::from(args), HSTRING::from("runas"));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info).map_err(|_| "Windows did not get your approval.".to_string())?;
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        if code == 0 {
+            Ok(())
+        } else {
+            Err("That did not work. Details are in error.log next to reach-host.exe.".into())
+        }
+    }
+}

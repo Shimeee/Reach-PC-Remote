@@ -1,0 +1,38 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f3f4f1, #14171a);
+  --card: light-dark(#ffffff, #1d2125);
+  --ink: light-dark(#1a1e21, #eceee9);
+  --soft: light-dark(#5b6468, #98a2a6);
+  --line: light-dark(#dcdfd9, #2e3439);
+  --go: light-dark(#0b6e5f, #5fd6bf);
+  --on-go: light-dark(#ffffff, #06231e);
+  --bad: light-dark(#b3261e, #ff9a8f);
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", sans-serif; padding: 28px; user-select: none; }
+header { margin-bottom: 24px; }
+h1 { font: 600 26px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-serif; overflow-wrap: anywhere; }
+h2 { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
+#state { color: var(--soft); }
+#state.on { color: var(--go); }
+section { display: flex; flex-direction: column; align-items: flex-start; }
+section p { color: var(--soft); margin-bottom: 18px; }
+button { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 9px 16px; cursor: pointer; }
+button:hover { border-color: var(--soft); }
+button:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+button:disabled { opacity: .55; cursor: default; }
+.primary { background: var(--go); border-color: var(--go); color: var(--on-go); font-weight: 600; }
+.link { background: none; border: 0; padding: 0; color: var(--go); text-decoration: underline; }
+/* A QR code needs dark on light in both themes to scan reliably. */
+#qr { width: 100%; max-width: 300px; aspect-ratio: 1; background: #fff; border-radius: 12px; margin-bottom: 18px; align-self: center; }
+#qr path { fill: #111; }
+#left { font-variant-numeric: tabular-nums; }
+ul { list-style: none; padding: 0; width: 100%; margin: 6px 0 18px; }
+li { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 8px; }
+li div { flex: 1; min-width: 0; }
+li b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li span { color: var(--soft); font-size: 13px; }
+li.connected span { color: var(--go); }
+#error { color: var(--bad); margin-top: 16px; user-select: text; }
