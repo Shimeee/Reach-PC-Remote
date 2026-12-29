@@ -61,6 +61,15 @@ class Vault(context: Context) {
         get() = prefs.getFloat("speed", 1f)
         set(v) = prefs.edit().putFloat("speed", v).apply()
 
+    var quality: Quality
+        get() = Quality.entries.firstOrNull { it.name == prefs.getString("quality", null) } ?: Quality.Sharp
+        set(v) = prefs.edit().putString("quality", v.name).apply()
+
+    /** Whether the PC's screen is shown while connected. */
+    var watch: Boolean
+        get() = prefs.getBoolean("watch", true)
+        set(v) = prefs.edit().putBoolean("watch", v).apply()
+
     fun load(): Pc? = try {
         prefs.getString("pc", null)?.let { saved ->
             val b = Base64.decode(saved, Base64.NO_WRAP)

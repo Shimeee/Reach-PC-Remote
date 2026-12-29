@@ -1,9 +1,11 @@
 package app.reach.phone
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -31,6 +33,16 @@ class Remote(private val app: Application) {
         private set
     var speed by mutableFloatStateOf(vault.speed)
         private set
+    var quality by mutableStateOf(vault.quality)
+        private set
+    var watch by mutableStateOf(vault.watch)
+        private set
+    /** What to say in place of the picture, and the shape of the PC's screen. */
+    var screenNote by mutableStateOf<String?>("Opening the screen…")
+        private set
+    var aspect by mutableFloatStateOf(16f / 9)
+        private set
+    private var screen: ScreenLink? = null
     /** A restart or shutdown Windows only allows by force, waiting for a yes. */
     var force by mutableStateOf<String?>(null)
     private var asked = ""
@@ -40,6 +52,16 @@ class Remote(private val app: Application) {
     fun changeSpeed(v: Float) {
         speed = v
         vault.speed = v
+    }
+
+    fun changeQuality(q: Quality) {
+        quality = q
+        vault.quality = q
+    }
+
+    fun toggleWatch() {
+        watch = !watch
+        vault.watch = watch
     }
 
     // ---- pairing ----
@@ -173,11 +195,46 @@ class Remote(private val app: Application) {
 
     private fun now() = android.os.SystemClock.elapsedRealtime()
 
+    // ---- the PC's screen ----
+
+    fun openScreen(surface: Surface, view: ScreenView) {
+        val target = pc ?: return
+        screen?.close()
+        lateinit var mine: ScreenLink
+        fun ui(f: () -> Unit) = main.post { if (screen === mine) f() }
+        mine = ScreenLink(target, quality, surface, object : ScreenLink.Events {
+            override fun size(width: Int, height: Int) { ui { aspect = width.toFloat() / height; view.pcSize(width, height) } }
+            override fun waiting() { ui { screenNote = "Waiting for the PC's screen…" } }
+            override fun shown() { ui { screenNote = null } }
+            override fun pointer(x: Int, y: Int, visible: Boolean) { ui { view.pointer(x, y, visible) } }
+            override fun shape(b: Bitmap) { ui { view.shape(b) } }
+            override fun ended(why: Throwable?) {
+                ui {
+                    screenNote = if (why is Denied && why.why == "old") "Update Reach on the PC to see its screen here."
+                    else "The picture stopped. Opening it again…"
+                    // While the remote itself is connected, keep trying.
+                    if (why != null && !(why is Denied)) main.postDelayed({
+                        if (screen === mine && link == Link.On && surface.isValid) openScreen(surface, view)
+                    }, 1200)
+                }
+            }
+        })
+        screen = mine
+        screenNote = "Opening the screen…"
+        mine.start()
+    }
+
+    fun closeScreen() {
+        screen?.close()
+        screen = null
+    }
+
     // ---- actions ----
 
     private fun send(o: JSONObject) { session?.takeIf { link == Link.On }?.send(frame(o)) }
 
     fun move(dx: Int, dy: Int) { session?.takeIf { link == Link.On }?.move(dx, dy) }
+    fun place(x: Int, y: Int) { session?.takeIf { link == Link.On }?.send(Session.place(x, y)) }
     fun scroll(v: Int, h: Int) { session?.takeIf { link == Link.On }?.send(Session.pair(SCROLL_FRAME, v, h)) }
     fun button(b: String, down: Boolean) = send(JSONObject().put("t", "button").put("b", b).put("down", down))
     fun click(b: String) { button(b, true); button(b, false) }

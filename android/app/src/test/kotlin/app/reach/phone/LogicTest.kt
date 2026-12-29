@@ -96,4 +96,65 @@ class LogicTest {
     @Test fun frames() {
         assertArrayEquals(byteArrayOf(0, 0, 0, 5, 2, -1, -7, 1, 44), Session.pair(MOVE_FRAME, -7, 300))
     }
+
+    private val touched = mutableListOf<String>()
+    private val glass = Glass(1f, object : Glass.Out {
+        override fun place(x: Int, y: Int) { touched += "at ${x * 100 / 65535},${y * 100 / 65535}" }
+        override fun scroll(v: Int, h: Int) { touched += "scroll${(v + h).sign()}" }
+        override fun click(button: String) { touched += button }
+        override fun hold(down: Boolean) { touched += if (down) "hold" else "release" }
+    }).apply { size(1000f, 500f) }
+
+    @Test fun tapClicksThere() {
+        glass.update(listOf(f(0, 251, 251)), 1000)
+        glass.update(emptyList(), 1050)
+        // A second tap close by lands on the same spot, for a double click.
+        glass.update(listOf(f(1, 262, 240)), 1200)
+        glass.update(emptyList(), 1240)
+        assertEquals(listOf("at 25,50", "left", "at 25,50", "left"), touched)
+    }
+
+    @Test fun holdRightClicksAndHoldMoveDrags() {
+        glass.update(listOf(f(0, 501, 251)), 0)
+        assertTrue(glass.tick(400))
+        glass.update(emptyList(), 500)
+        assertEquals(listOf("at 50,50", "right"), touched)
+        touched.clear()
+        glass.update(listOf(f(0, 101, 51)), 1000)
+        glass.tick(1400)
+        glass.update(listOf(f(0, 901, 451)), 1500)
+        glass.update(emptyList(), 1600)
+        assertEquals(listOf("at 10,10", "hold", "at 90,90", "release"), touched)
+    }
+
+    @Test fun enlargedTapsStillLandRight() {
+        glass.update(listOf(f(0, 400, 250), f(1, 600, 250)), 0)
+        glass.update(listOf(f(0, 300, 250), f(1, 700, 250)), 50)
+        glass.update(emptyList(), 100)
+        assertEquals(2f, glass.zoom, 0.01f)
+        assertEquals(emptyList<String>(), touched)
+        glass.update(listOf(f(0, 501, 251)), 1000)
+        glass.update(emptyList(), 1050)
+        glass.update(listOf(f(0, 1, 1)), 3000)
+        glass.update(emptyList(), 3050)
+        assertEquals(listOf("at 50,50", "left", "at 25,25", "left"), touched)
+        touched.clear()
+        // One finger now moves the picture, and never past its edge.
+        glass.update(listOf(f(0, 100, 100)), 5000)
+        glass.update(listOf(f(0, 990, 490)), 5100)
+        glass.update(emptyList(), 5200)
+        assertEquals(emptyList<String>(), touched)
+        assertEquals(0f, glass.left, 0f)
+    }
+
+    @Test fun oneFingerScrolls() {
+        glass.update(listOf(f(0, 501, 401)), 0)
+        glass.update(listOf(f(0, 501, 301)), 60)
+        glass.update(emptyList(), 90)
+        assertEquals(listOf("at 50,80", "scroll-"), touched)
+    }
+
+    @Test fun placesUseTheFullRange() {
+        assertArrayEquals(byteArrayOf(0, 0, 0, 5, 4, -1, -1, 0, 0), Session.place(65535, -4))
+    }
 }

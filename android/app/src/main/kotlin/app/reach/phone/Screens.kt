@@ -1,6 +1,9 @@
 package app.reach.phone
 
+import android.app.Activity
 import android.content.ClipboardManager
+import android.content.res.Configuration
+import android.view.Surface
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,15 +24,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,6 +44,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
@@ -132,7 +142,17 @@ private fun HomeScreen(r: Remote) {
             Notice(r)
             Text("Pointer speed", Modifier.padding(top = 36.dp), color = Soft)
             Slider(r.speed, r::changeSpeed, valueRange = 0.4f..2.5f, modifier = Modifier.semantics { contentDescription = "Pointer speed" })
-            TextButton({ forget = true }) { Text("Forget this PC", color = Soft) }
+            Text("Picture quality", Modifier.padding(top = 12.dp, bottom = 8.dp), color = Soft)
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
+                Quality.entries.forEach { q ->
+                    val on = q == r.quality
+                    Surface(
+                        { r.changeQuality(q) }, Modifier.weight(1f).height(44.dp).semantics { selected = on },
+                        shape = RoundedCornerShape(10.dp), color = if (on) Color(0xFF24463F) else Card, contentColor = if (on) Go else Paper,
+                    ) { Box(contentAlignment = Alignment.Center) { Text(q.label, fontSize = 14.sp, maxLines = 1) } }
+                }
+            }
+            TextButton({ forget = true }, Modifier.padding(top = 12.dp)) { Text("Forget this PC", color = Soft) }
         }
     }
     if (forget) Confirm("Forget ${pc.name}?", "To use it again you will need to scan a new code.", "Forget", { forget = false }) { r.forget() }
@@ -170,72 +190,61 @@ private fun RemoteScreen(r: Remote) {
     var asking by remember { mutableStateOf<Power?>(null) }
     var box by remember { mutableStateOf<KeyBox?>(null) }
     BackHandler { if (keyboard) keyboard = false else r.disconnect() }
+    val wide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val full = wide && r.watch
+    FullScreen(full)
 
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
-            Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
-                Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(r.notice ?: "Connected", color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
-            }
-            Icon(R.drawable.ic_keyboard, "Keyboard", keyboard) { keyboard = !keyboard }
-            Box {
-                Icon(R.drawable.ic_power, "Power") { menu = true }
-                DropdownMenu(menu, { menu = false }) {
-                    powers.forEach { p ->
-                        DropdownMenuItem({ Text(p.label, fontSize = 16.sp) }, {
-                            menu = false
-                            r.notice = null
-                            if (p.ask == null) r.power(p.action) else asking = p
-                        })
-                    }
+    val screenIcon = @Composable { Icon(R.drawable.ic_screen, "PC screen", r.watch) { r.toggleWatch() } }
+    val keyboardIcon = @Composable { Icon(R.drawable.ic_keyboard, "Keyboard", keyboard) { keyboard = !keyboard } }
+    val powerIcon = @Composable {
+        Box {
+            Icon(R.drawable.ic_power, "Power") { menu = true }
+            DropdownMenu(menu, { menu = false }) {
+                powers.forEach { p ->
+                    DropdownMenuItem({ Text(p.label, fontSize = 16.sp) }, {
+                        menu = false
+                        r.notice = null
+                        if (p.ask == null) r.power(p.action) else asking = p
+                    })
                 }
             }
         }
+    }
 
-        val shape = RoundedCornerShape(18.dp)
-        var surface by remember { mutableStateOf<TouchpadView?>(null) }
-        Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 12.dp).clip(shape).background(Card).border(1.dp, Line, shape)) {
-            AndroidView(
-                factory = { c ->
-                    TouchpadView(c, object : Touchpad.Out {
-                        override fun move(dx: Int, dy: Int) = r.move(dx, dy)
-                        override fun scroll(v: Int, h: Int) = r.scroll(v, h)
-                        override fun click(button: String) { box?.reset(); r.click(button) }
-                        override fun hold(down: Boolean) { if (down) box?.reset(); r.button("left", down) }
-                    }).also { surface = it }
-                },
-                update = { it.pad.speed = r.speed },
-                modifier = Modifier.fillMaxSize(),
-            )
-            // Touch is read here and not in the view: a view gets nothing while the
-            // first finger is somewhere else, such as holding Left click.
-            Box(
-                Modifier.fillMaxSize().pointerInput(surface) {
-                    val view = surface ?: return@pointerInput
-                    try {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val e = awaitPointerEvent()
-                                val down = e.changes.filter { it.pressed }
-                                    .map { Touchpad.Finger(it.id.value.toInt(), it.position.x, it.position.y) }
-                                view.touch(down, e.changes.maxOf { it.uptimeMillis })
-                                e.changes.forEach { it.consume() }
-                            }
-                        }
-                    } finally {
-                        view.cancel()
-                    }
-                },
-            )
+    Column(Modifier.fillMaxSize()) {
+        if (full) {
+            // Held sideways the picture gets everything except one strip of buttons.
+            Row(Modifier.fillMaxWidth().weight(1f)) {
+                Box(Modifier.weight(1f).fillMaxHeight(), Alignment.Center) {
+                    PcScreen(r, Modifier.aspectRatio(r.aspect)) { box?.reset() }
+                }
+                Column(Modifier.fillMaxHeight().padding(horizontal = 2.dp), Arrangement.SpaceEvenly) {
+                    Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
+                    keyboardIcon()
+                    screenIcon()
+                    powerIcon()
+                }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
+                Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+                    Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(r.notice ?: "Connected", color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
+                }
+                screenIcon()
+                keyboardIcon()
+                powerIcon()
+            }
+            if (r.watch) PcScreen(r, Modifier.fillMaxWidth().padding(bottom = 10.dp).aspectRatio(r.aspect)) { box?.reset() }
+            Pad(r, Modifier.fillMaxWidth().weight(1f)) { box?.reset() }
+            Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(8.dp)) {
+                MouseButton("Left click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
+                MouseButton("Right click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("right", it) }
+            }
         }
 
-        Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(8.dp)) {
-            MouseButton("Left click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
-            MouseButton("Right click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("right", it) }
-        }
-
-        Keys(r) { box?.reset() }
+        if (!full || keyboard) Keys(r) { box?.reset() }
 
         if (keyboard) {
             Row(
@@ -269,6 +278,90 @@ private fun RemoteScreen(r: Remote) {
     }
     asking?.let { p ->
         Confirm("${p.label} ${r.pc?.name.orEmpty()}?", p.ask.orEmpty(), p.label, { asking = null }) { r.power(p.action) }
+    }
+}
+
+/** Hides the clock and navigation bars while [on]. */
+@Composable
+private fun FullScreen(on: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(on) {
+        val window = (view.context as? Activity)?.window
+        val bars = window?.let { WindowCompat.getInsetsController(it, view) }
+        if (on) {
+            bars?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars?.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose { if (on) bars?.show(WindowInsetsCompat.Type.systemBars()) }
+    }
+}
+
+/**
+ * Gives every finger that landed here to [touch]. Read here and not in the views: a view gets
+ * nothing while the first finger is somewhere else, such as holding Left click.
+ */
+private fun Modifier.fingers(key: Any?, touch: (List<Touchpad.Finger>, Long) -> Unit, cancel: () -> Unit) = pointerInput(key) {
+    try {
+        awaitPointerEventScope {
+            while (true) {
+                val e = awaitPointerEvent()
+                touch(
+                    e.changes.filter { it.pressed }.map { Touchpad.Finger(it.id.value.toInt(), it.position.x, it.position.y) },
+                    e.changes.maxOf { it.uptimeMillis },
+                )
+                e.changes.forEach { it.consume() }
+            }
+        }
+    } finally {
+        cancel()
+    }
+}
+
+@Composable
+private fun Pad(r: Remote, modifier: Modifier, before: () -> Unit) {
+    var view by remember { mutableStateOf<TouchpadView?>(null) }
+    val first by rememberUpdatedState(before)
+    val shape = RoundedCornerShape(18.dp)
+    Box(modifier.padding(horizontal = 12.dp).clip(shape).background(Card).border(1.dp, Line, shape)) {
+        AndroidView(
+            factory = { c ->
+                TouchpadView(c, object : Touchpad.Out {
+                    override fun move(dx: Int, dy: Int) = r.move(dx, dy)
+                    override fun scroll(v: Int, h: Int) = r.scroll(v, h)
+                    override fun click(button: String) { first(); r.click(button) }
+                    override fun hold(down: Boolean) { if (down) first(); r.button("left", down) }
+                }).also { view = it }
+            },
+            update = { it.pad.speed = r.speed },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(Modifier.fillMaxSize().fingers(view, { f, t -> view?.touch(f, t) }, { view?.cancel() }))
+    }
+}
+
+@Composable
+private fun PcScreen(r: Remote, modifier: Modifier, before: () -> Unit) {
+    var view by remember { mutableStateOf<ScreenView?>(null) }
+    val first by rememberUpdatedState(before)
+    DisposableEffect(Unit) { onDispose { r.closeScreen() } }
+    Box(modifier.clipToBounds().background(Color.Black), Alignment.Center) {
+        AndroidView(
+            factory = { c ->
+                lateinit var v: ScreenView
+                v = ScreenView(c, object : Glass.Out {
+                    override fun place(x: Int, y: Int) = r.place(x, y)
+                    override fun scroll(v: Int, h: Int) = r.scroll(v, h)
+                    override fun click(button: String) { first(); r.click(button) }
+                    override fun hold(down: Boolean) { if (down) first(); r.button("left", down) }
+                }, object : ScreenView.Events {
+                    override fun surface(s: Surface?) { if (s != null) r.openScreen(s, v) else r.closeScreen() }
+                })
+                v.also { view = it }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(Modifier.fillMaxSize().fingers(view, { f, t -> view?.touch(f, t) }, { view?.cancel() }))
+        r.screenNote?.let { Text(it, Modifier.padding(16.dp), color = Soft, fontSize = 14.sp) }
     }
 }
 

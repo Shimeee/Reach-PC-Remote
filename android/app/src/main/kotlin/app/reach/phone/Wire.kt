@@ -25,6 +25,7 @@ class Denied(val why: String) : IOException("denied: $why")
 const val JSON_FRAME = 1
 const val MOVE_FRAME = 2
 const val SCROLL_FRAME = 3
+const val PLACE_FRAME = 4
 
 fun frame(kind: Int, body: ByteArray): ByteArray =
     ByteBuffer.allocate(5 + body.size).putInt(body.size + 1).put(kind.toByte()).put(body).array()
@@ -231,8 +232,13 @@ class Session(private val pc: Pc, private val events: Events) {
         private const val PING_MS = 5000L
 
         fun pair(kind: Int, a: Int, b: Int): ByteArray {
-            fun fit(v: Int) = v.coerceIn(-32768, 32767).toShort()
-            return frame(kind, ByteBuffer.allocate(4).putShort(fit(a)).putShort(fit(b)).array())
+            fun fit(v: Int) = v.coerceIn(-32768, 32767)
+            return raw(kind, fit(a), fit(b))
         }
+
+        fun place(x: Int, y: Int) = raw(PLACE_FRAME, x.coerceIn(0, 65535), y.coerceIn(0, 65535))
+
+        private fun raw(kind: Int, a: Int, b: Int) =
+            frame(kind, ByteBuffer.allocate(4).putShort(a.toShort()).putShort(b.toShort()).array())
     }
 }

@@ -400,6 +400,7 @@ fn pc_info(s: &Shared) -> Value {
     json!({
         "name": pc_name(),
         "port": s.mode.port,
+        "screen": true,
         "addrs": nets.iter().map(|n| n.0.to_string()).collect::<Vec<_>>(),
         "macs": nets.iter().filter_map(|n| n.1.clone()).collect::<Vec<_>>(),
     })

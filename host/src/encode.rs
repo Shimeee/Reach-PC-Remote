@@ -400,3 +400,33 @@ impl Scaler {
         Ok(tex)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::Capturer;
+
+    /// Uses the real monitor, so it only runs when asked: cargo test -- --ignored
+    /// Nothing of the picture is kept or shown, only sizes and times.
+    #[test]
+    #[ignore]
+    fn the_real_screen_encodes() {
+        let mut c = Capturer::new().unwrap();
+        while !c.poll(1000).unwrap().picture {}
+        let size = (c.picture.width & !1, c.picture.height & !1);
+        let mut e = Encoder::new(&c.picture, size, 60, 16_000).unwrap();
+        let (mut packets, mut times) = (Vec::new(), Vec::new());
+        for i in 0..180 {
+            let _ = c.poll(8).unwrap();
+            let t = Instant::now();
+            packets.extend(e.encode(&c.picture, i == 0).unwrap());
+            times.push(t.elapsed());
+        }
+        times.sort();
+        println!(
+            "{size:?} {} packets={} first={} median={:?} p95={:?} worst={:?}",
+            e.name, packets.len(), packets[0].data.len(), times[90], times[171], times[179]
+        );
+        assert!(packets[0].key && packets.len() >= 178);
+    }
+}
