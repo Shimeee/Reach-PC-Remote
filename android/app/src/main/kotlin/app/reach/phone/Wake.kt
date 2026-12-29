@@ -14,13 +14,15 @@ object Wake {
     }
 
     /** Returns false when nothing could be sent, for example without Wi-Fi. */
-    fun send(macs: List<String>): Boolean {
+    fun send(macs: List<String>, addrs: List<String>): Boolean {
         val targets = buildSet<InetAddress> {
             add(InetAddress.getByName("255.255.255.255"))
             NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
                 .filter { runCatching { it.isUp && !it.isLoopback }.getOrDefault(false) }
                 .flatMap { it.interfaceAddresses }
                 .mapNotNullTo(this) { it.broadcast }
+            // Straight to its last address too: some routers hold back broadcasts.
+            addrs.mapNotNullTo(this) { runCatching { InetAddress.getByName(it) }.getOrNull() }
         }
         var sent = false
         DatagramSocket().use { s ->

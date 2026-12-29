@@ -20,6 +20,7 @@ class Remote(private val app: Application) {
     private val vault = Vault(app)
     private var session: Session? = null
     private var giveUpAt = 0L
+    @Volatile private var wakes = 0
 
     var pc by mutableStateOf(vault.load())
         private set
@@ -86,11 +87,19 @@ class Remote(private val app: Application) {
     fun wake() {
         val target = pc ?: return
         begin(Link.Waking, 180_000)
+        val mine = ++wakes
         Thread {
-            val sent = runCatching { Wake.send(target.macs) }.getOrDefault(false)
-            if (!sent) main.post {
-                disconnect()
-                notice = "Could not send the power-on signal. Is Wi-Fi on?"
+            var first = true
+            // Again and again until the PC answers: one sent while it is still
+            // shutting down, or while its network link comes back, is lost.
+            while (link == Link.Waking && mine == wakes) {
+                val sent = runCatching { Wake.send(target.macs, target.addrs) }.getOrDefault(false)
+                if (first && !sent) main.post {
+                    disconnect()
+                    notice = "Could not send the power-on signal. Is Wi-Fi on?"
+                }
+                first = false
+                Thread.sleep(3000)
             }
         }.start()
     }
@@ -146,7 +155,7 @@ class Remote(private val app: Application) {
         } else {
             val woke = link == Link.Waking
             disconnect()
-            notice = if (woke) "The PC did not wake up. Check that Wake on LAN is on in its BIOS."
+            notice = if (woke) "The PC did not wake up. Check that its network cable is in and the light next to it stays on while the PC is off."
             else "The PC is not answering. If it is off, turn it on from here."
         }
     }
