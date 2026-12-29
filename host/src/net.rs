@@ -5,6 +5,7 @@
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,12 +23,12 @@ use crate::input::{self, Button, Event, Mod};
 use crate::store::{self, Store};
 use crate::util::{exe_dir, log};
 use crate::timer::Timers;
-use crate::{audio, local, power, screen};
+use crate::{audio, helper, local, power, screen};
 
 pub const PORT: u16 = 47820;
 pub const LOG: &str = "agent.log";
 const PAIRING_TIME: Duration = Duration::from_secs(180);
-const KIND_JSON: u8 = 1;
+pub const KIND_JSON: u8 = 1;
 const KIND_MOVE: u8 = 2;
 const KIND_SCROLL: u8 = 3;
 const KIND_PLACE: u8 = 4;
@@ -39,11 +40,13 @@ pub struct Mode {
     pub pipe: &'static str,
     pub dev: bool,
     locked: bool,
+    /// Development: the only folder a phone sees.
+    files: PathBuf,
 }
 
 impl Mode {
     pub fn installed() -> Self {
-        Mode { dir: exe_dir().join("data"), port: PORT, pipe: local::PIPE, dev: false, locked: false }
+        Mode { dir: exe_dir().join("data"), port: PORT, pipe: local::PIPE, dev: false, locked: false, files: PathBuf::new() }
     }
     /// The development agent is only reachable from this PC.
     fn bind(&self) -> Ipv4Addr {
@@ -51,7 +54,9 @@ impl Mode {
     }
     pub fn dev(dir: &str) -> Self {
         let locked = std::env::var_os("REACH_DEV_LOCKED").is_some();
-        Mode { dir: dir.into(), port: PORT + 1, pipe: local::DEV_PIPE, dev: true, locked }
+        let files = PathBuf::from(dir).join("files");
+        let _ = std::fs::create_dir_all(&files);
+        Mode { dir: dir.into(), port: PORT + 1, pipe: local::DEV_PIPE, dev: true, locked, files }
     }
 }
 
@@ -67,7 +72,8 @@ pub struct Shared {
     connected: Mutex<Vec<String>>,
     fingerprint: String,
     input: Sender<Event>,
-    awake: Sender<bool>,
+    awake: Sender<power::Awake>,
+    transfers: AtomicUsize,
     timers: Timers,
     /// Announces the id of a phone that was just removed.
     removed: broadcast::Sender<String>,
@@ -77,6 +83,19 @@ pub struct Shared {
 #[allow(deprecated)]
 fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
+}
+
+impl Shared {
+    fn keep_awake(&self) {
+        let how = if !lock(&self.connected).is_empty() {
+            power::Awake::Screen
+        } else if self.transfers.load(SeqCst) > 0 {
+            power::Awake::System
+        } else {
+            power::Awake::No
+        };
+        let _ = self.awake.send(how);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -98,6 +117,7 @@ pub fn run(mode: Mode) -> Result<()> {
     }
     let shared = Arc::new(Shared {
         awake,
+        transfers: AtomicUsize::new(0),
         timers: Timers::open(&mode.dir),
         input: input::start(mode.dev),
         store: Mutex::new(store),
@@ -148,16 +168,26 @@ async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) ->
                         log(LOG, &format!("{from} sound: {e:#}"));
                     }
                 }
+                Ok(Ok(Some((stream, id, Role::Files)))) => {
+                    shared.transfers.fetch_add(1, SeqCst);
+                    shared.keep_awake();
+                    let end = files(stream, &id, &shared).await;
+                    shared.transfers.fetch_sub(1, SeqCst);
+                    shared.keep_awake();
+                    if let Err(e) = end {
+                        log(LOG, &format!("{from} files: {e:#}"));
+                    }
+                }
                 Ok(Ok(Some((stream, id, Role::Control)))) => {
                     lock(&shared.connected).push(id.clone());
-                    let _ = shared.awake.send(true);
+                    shared.keep_awake();
                     let end = session(stream, &id, &shared).await;
                     let mut c = lock(&shared.connected);
                     if let Some(i) = c.iter().position(|x| *x == id) {
                         c.swap_remove(i);
                     }
-                    let _ = shared.awake.send(!c.is_empty());
                     drop(c);
+                    shared.keep_awake();
                     let _ = shared.input.send(Event::ReleaseAll);
                     if let Err(e) = end {
                         log(LOG, &format!("{from}: {e:#}"));
@@ -179,6 +209,8 @@ enum Role {
     Control,
     Screen(screen::Options),
     Sound,
+    /// One request or one transfer.
+    Files,
 }
 
 /// Returns the stream once the phone proved who it is; None after pairing,
@@ -217,6 +249,7 @@ async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(
                     "" => Role::Control,
                     "screen" => Role::Screen(serde_json::from_value(m["screen"].clone())?),
                     "audio" => Role::Sound,
+                    "files" => Role::Files,
                     other => bail!("unknown role {other}"),
                 };
                 return Ok(Some((stream, id, role)));
@@ -370,6 +403,46 @@ async fn pump(
     }
 }
 
+/// Passes everything on to a helper that runs as the signed-in person.
+async fn files(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
+    let mut removed = s.removed.subscribe();
+    if !lock(&s.store).phones.iter().any(|p| p.id == id) {
+        return Ok(());
+    }
+    let mut helper = match helper::start(s.mode.dev.then_some(&s.mode.files)) {
+        Ok(h) => h,
+        Err(e) => {
+            log(LOG, &format!("files: {e:#}"));
+            send_json(&mut stream, &json!({"t": "error", "why": "signin"})).await?;
+            let _ = stream.shutdown().await;
+            return Ok(());
+        }
+    };
+    let (mut from, mut to) = tokio::io::split(stream);
+    let send = async {
+        while let Some(b) = helper.from.recv().await {
+            timeout(Duration::from_secs(60), async {
+                to.write_all(&b).await?;
+                to.flush().await
+            })
+            .await??;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let receive = async {
+        loop {
+            let (kind, body) = timeout(Duration::from_secs(60), read_frame(&mut from, 1 << 20)).await??;
+            helper.to.send(frame(kind, &[&body])).await?;
+        }
+    };
+    let gone = async { while removed.recv().await.is_ok_and(|g| g != id) {} };
+    let end: Result<()> = tokio::select! { r = send => r, r = receive => r, _ = gone => Ok(()) };
+    match end {
+        Err(e) if e.is::<std::io::Error>() => Ok(()),
+        r => r,
+    }
+}
+
 async fn watch_timer(s: Arc<Shared>) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -491,6 +564,8 @@ fn pc_info(s: &Shared) -> Value {
         "port": s.mode.port,
         "screen": true,
         "audio": true,
+        "files": true,
+        "version": env!("CARGO_PKG_VERSION"),
         "timer": s.timers.info(),
         "addrs": nets.iter().map(|n| n.0.to_string()).collect::<Vec<_>>(),
         "macs": nets.iter().filter_map(|n| n.1.clone()).collect::<Vec<_>>(),

@@ -31,13 +31,25 @@ impl std::fmt::Display for Locked {
 
 impl std::error::Error for Locked {}
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Awake {
+    No,
+    /// A transfer is running; the screen may turn off.
+    System,
+    Screen,
+}
+
 /// While a phone is connected the PC stays awake with its screen on. After being
 /// woken over the network Windows would otherwise go back to sleep in 2 minutes.
-pub fn stay_awake(connected: std::sync::mpsc::Receiver<bool>) {
+pub fn stay_awake(connected: std::sync::mpsc::Receiver<Awake>) {
     // The setting belongs to the thread that made it, so this one stays around.
     std::thread::spawn(move || {
         for on in connected {
-            let extra = if on { ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { EXECUTION_STATE(0) };
+            let extra = match on {
+                Awake::No => EXECUTION_STATE(0),
+                Awake::System => ES_SYSTEM_REQUIRED,
+                Awake::Screen => ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+            };
             unsafe { SetThreadExecutionState(ES_CONTINUOUS | extra) };
         }
     });

@@ -9,7 +9,7 @@ import tls from 'node:tls';
 import assert from 'node:assert/strict';
 
 const exe = join(import.meta.dirname, '../target/release/reach-host.exe');
-const dir = mkdtempSync(join(tmpdir(), 'reach-e2e-'));
+export const dir = mkdtempSync(join(tmpdir(), 'reach-e2e-'));
 export const agent = spawn(exe, ['agent', '--dev', dir]);
 export let out = '';
 agent.stdout.on('data', d => (out += d));

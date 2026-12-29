@@ -2,6 +2,7 @@ mod audio;
 mod capture;
 mod desktop;
 mod encode;
+mod helper;
 mod input;
 mod local;
 mod net;
@@ -11,6 +12,7 @@ mod service;
 mod setup;
 mod store;
 mod timer;
+mod user;
 mod util;
 
 use windows::Win32::UI::HiDpi::*;
@@ -26,6 +28,9 @@ fn main() {
         ["agent"] => net::run(net::Mode::installed()),
         // Development: own folder, port and pipe; input and power are only logged.
         ["agent", "--dev", dir] => net::run(net::Mode::dev(dir)),
+        // Started by the agent, as the signed-in person.
+        ["user"] => user::run(None),
+        ["user", "--dev", dir] => user::run(Some(dir)),
         ["install"] => setup::install(),
         ["uninstall"] => setup::uninstall(),
         ["pair"] => local::request(local::PIPE, r#"{"cmd":"pair"}"#).map(|r| println!("{r}")),
