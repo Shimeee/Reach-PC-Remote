@@ -1,3 +1,4 @@
+mod audio;
 mod capture;
 mod desktop;
 mod encode;
@@ -9,6 +10,7 @@ mod screen;
 mod service;
 mod setup;
 mod store;
+mod timer;
 mod util;
 
 use windows::Win32::UI::HiDpi::*;

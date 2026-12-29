@@ -14,14 +14,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, mpsc::Receiver, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 use crate::input::{self, Button, Event, Mod};
 use crate::store::{self, Store};
 use crate::util::{exe_dir, log};
-use crate::{local, power, screen};
+use crate::timer::Timers;
+use crate::{audio, local, power, screen};
 
 pub const PORT: u16 = 47820;
 pub const LOG: &str = "agent.log";
@@ -67,6 +68,7 @@ pub struct Shared {
     fingerprint: String,
     input: Sender<Event>,
     awake: Sender<bool>,
+    timers: Timers,
     /// Announces the id of a phone that was just removed.
     removed: broadcast::Sender<String>,
 }
@@ -96,6 +98,7 @@ pub fn run(mode: Mode) -> Result<()> {
     }
     let shared = Arc::new(Shared {
         awake,
+        timers: Timers::open(&mode.dir),
         input: input::start(mode.dev),
         store: Mutex::new(store),
         pairing: Mutex::new(None),
@@ -111,6 +114,7 @@ pub fn run(mode: Mode) -> Result<()> {
                 .with_context(|| format!("port {}", shared.mode.port))?;
             log(LOG, &format!("listening on port {}", shared.mode.port));
             tokio::spawn(local::serve(shared.clone()));
+            tokio::spawn(watch_timer(shared.clone()));
             accept(listener, TlsAcceptor::from(Arc::new(tls)), shared).await
         },
     )
@@ -138,6 +142,12 @@ async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) ->
                         log(LOG, &format!("{from} screen: {e:#}"));
                     }
                 }
+                Ok(Ok(Some((stream, id, Role::Sound)))) => {
+                    let out = audio::start(shared.mode.dev);
+                    if let Err(e) = pump(stream, &id, &shared, out, |_, _| Ok(())).await {
+                        log(LOG, &format!("{from} sound: {e:#}"));
+                    }
+                }
                 Ok(Ok(Some((stream, id, Role::Control)))) => {
                     lock(&shared.connected).push(id.clone());
                     let _ = shared.awake.send(true);
@@ -163,11 +173,12 @@ async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) ->
 
 type Stream = tokio_rustls::server::TlsStream<TcpStream>;
 
-/// A phone opens one connection to control and, when it shows the screen, another
-/// for that, so a big picture never delays a click.
+/// A phone opens one connection to control and one each for the screen and the
+/// sound, so a big picture never delays a click.
 enum Role {
     Control,
     Screen(screen::Options),
+    Sound,
 }
 
 /// Returns the stream once the phone proved who it is; None after pairing,
@@ -202,10 +213,11 @@ async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(
             let known = lock(&s.store).check(field("id"), field("key")).map(|p| p.id.clone());
             if let Some(id) = known {
                 send_json(&mut stream, &json!({"t": "welcome", "pc": pc_info(s)})).await?;
-                let role = if field("role") == "screen" {
-                    Role::Screen(serde_json::from_value(m["screen"].clone())?)
-                } else {
-                    Role::Control
+                let role = match field("role") {
+                    "" => Role::Control,
+                    "screen" => Role::Screen(serde_json::from_value(m["screen"].clone())?),
+                    "audio" => Role::Sound,
+                    other => bail!("unknown role {other}"),
                 };
                 return Ok(Some((stream, id, role)));
             }
@@ -230,6 +242,16 @@ enum Msg {
         #[serde(default)]
         force: bool,
     },
+    /// No action: cancel the timer.
+    Timer {
+        a: Option<power::Action>,
+        #[serde(default)]
+        secs: u32,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Nothing given: only ask.
+    Volume { v: Option<f32>, mute: Option<bool> },
 }
 
 async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
@@ -272,30 +294,57 @@ async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
                     send_json(&mut stream, &r).await?;
                 }
             }
-            _ => bail!("bad message kind {kind}"),
+            // Something a newer app can do and this PC cannot yet.
+            _ => {}
         }
     }
 }
 
 async fn show_screen(stream: Stream, id: &str, o: screen::Options, s: &Shared) -> Result<()> {
-    let mut removed = s.removed.subscribe();
-    if !lock(&s.store).phones.iter().any(|p| p.id == id) {
-        return Ok(());
-    }
     // A monitor that went to sleep only wakes up for real input.
     if !s.mode.dev {
         let _ = s.input.send(Event::Move(1, 0));
         let _ = s.input.send(Event::Move(-1, 0));
     }
+    let (link, out) = screen::start(o, s.mode.dev);
+    pump(stream, id, s, out, |kind, body| {
+        match (kind, body) {
+            (KIND_ACK, &[a, b, c, d]) => link.ack(u32::from_be_bytes([a, b, c, d])),
+            (KIND_JSON, body) => {
+                let m: Value = serde_json::from_slice(body)?;
+                match m["t"].as_str() {
+                    Some("ping") => link.pong(),
+                    Some("key") => link.want_key(),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Sends what comes out of `out` until the phone hangs up, goes silent or is removed.
+async fn pump(
+    stream: Stream,
+    id: &str,
+    s: &Shared,
+    mut out: Receiver<Vec<u8>>,
+    mut heard: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut removed = s.removed.subscribe();
+    if !lock(&s.store).phones.iter().any(|p| p.id == id) {
+        return Ok(());
+    }
     let (mut from, mut to) = tokio::io::split(stream);
-    let (link, mut out) = screen::start(o, s.mode.dev);
     let send = async {
         loop {
             // A still screen sends nothing for minutes, and the phone takes a silent
             // line for a dead one.
             let frame = match timeout(Duration::from_secs(3), out.recv()).await {
                 Ok(Some(f)) => f,
-                Ok(None) => break,
+                Ok(None) => return Ok(()),
                 Err(_) => json_frame(&json!({"t": "pong"})),
             };
             // Flushed one by one: a frame waiting in a buffer is a late frame.
@@ -305,33 +354,33 @@ async fn show_screen(stream: Stream, id: &str, o: screen::Options, s: &Shared) -
             })
             .await??;
         }
-        Ok(())
     };
     let receive = async {
         loop {
             let (kind, body) = timeout(Duration::from_secs(20), read_frame(&mut from, 4096)).await??;
-            match (kind, &body[..]) {
-                (KIND_ACK, &[a, b, c, d]) => link.ack(u32::from_be_bytes([a, b, c, d])),
-                (KIND_JSON, body) => {
-                    let m: Value = serde_json::from_slice(body)?;
-                    match m["t"].as_str() {
-                        Some("ping") => link.pong(),
-                        Some("key") => link.want_key(),
-                        _ => {}
-                    }
-                }
-                _ => bail!("bad message kind {kind}"),
-            }
+            heard(kind, &body)?;
         }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
     };
     let gone = async { while removed.recv().await.is_ok_and(|g| g != id) {} };
-    let end = tokio::select! { r = send => r, r = receive => r, _ = gone => Ok(()) };
+    let end: Result<()> = tokio::select! { r = send => r, r = receive => r, _ = gone => Ok(()) };
     match end {
         // Hanging up is how the phone ends the stream.
         Err(e) if e.is::<std::io::Error>() => Ok(()),
         r => r,
+    }
+}
+
+async fn watch_timer(s: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(t) = s.timers.due() else { continue };
+        log(LOG, &format!("timer: {:?}{}", t.a, if t.force { " forced" } else { "" }));
+        if s.mode.dev {
+            println!("timer {:?} in {}", t.a, t.left());
+        } else if let Err(e) = power::run(t.a, t.force, t.left()) {
+            log(LOG, &format!("timer failed: {e:#}"));
+            let _ = s.timers.cancel();
+        }
     }
 }
 
@@ -344,6 +393,21 @@ fn handle(m: Msg, s: &Shared) -> Option<Value> {
             Some(vk) => Event::Key(vk, mods),
             None => return Some(json!({"t": "error", "why": "key"})),
         },
+        Msg::Timer { a, secs, force } => {
+            return Some(match set_timer(a, secs, force, s) {
+                Ok(()) => s.timers.info(),
+                Err(e) => {
+                    log(LOG, &format!("timer: {e:#}"));
+                    json!({"t": "error", "why": "power"})
+                }
+            })
+        }
+        Msg::Volume { v, mute } => {
+            return Some(audio::volume(v, mute, s.mode.dev).unwrap_or_else(|e| {
+                log(LOG, &format!("volume: {e:#}"));
+                json!({"t": "error", "why": "volume"})
+            }))
+        }
         Msg::Power { a, force } => {
             log(LOG, &format!("power: {a:?}{}", if force { " forced" } else { "" }));
             if s.mode.dev {
@@ -354,7 +418,7 @@ fn handle(m: Msg, s: &Shared) -> Option<Value> {
                 }
                 return Some(json!({"t": "done"}));
             }
-            return Some(match power::run(a, force) {
+            return Some(match power::run(a, force, 0) {
                 Ok(()) => json!({"t": "done"}),
                 Err(e) if e.is::<power::Locked>() => json!({"t": "error", "why": "locked"}),
                 Err(e) => {
@@ -366,6 +430,23 @@ fn handle(m: Msg, s: &Shared) -> Option<Value> {
     };
     let _ = s.input.send(event);
     None
+}
+
+fn set_timer(a: Option<power::Action>, secs: u32, force: bool, s: &Shared) -> Result<()> {
+    // Also before a new one: the old countdown must not go on beside it.
+    if s.timers.cancel()? && !s.mode.dev {
+        power::stop_countdown()?;
+    }
+    match a {
+        Some(a) => {
+            log(LOG, &format!("timer set: {a:?} in {secs} s"));
+            s.timers.start(a, secs, force)
+        }
+        None => {
+            log(LOG, "timer cancelled");
+            Ok(())
+        }
+    }
 }
 
 async fn read_frame(r: &mut (impl AsyncRead + Unpin), max: usize) -> Result<(u8, Vec<u8>)> {
@@ -408,6 +489,8 @@ fn pc_info(s: &Shared) -> Value {
         "name": pc_name(),
         "port": s.mode.port,
         "screen": true,
+        "audio": true,
+        "timer": s.timers.info(),
         "addrs": nets.iter().map(|n| n.0.to_string()).collect::<Vec<_>>(),
         "macs": nets.iter().filter_map(|n| n.1.clone()).collect::<Vec<_>>(),
     })

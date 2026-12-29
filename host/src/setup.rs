@@ -43,7 +43,7 @@ pub fn uninstall() -> Result<()> {
     for f in ["reach-host.exe", "service.log", "agent.log", "error.log"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
-    for f in ["cert.der", "private.key", "phones.json"] {
+    for f in ["cert.der", "private.key", "phones.json", "timer.json"] {
         let _ = std::fs::remove_file(dir.join("data").join(f));
     }
     let _ = std::fs::remove_dir(dir.join("data"));

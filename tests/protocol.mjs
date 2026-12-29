@@ -33,8 +33,26 @@ main(async () => {
   check('an unknown message does not end the session', (await c.next()).why === 'unsupported');
   c.send(js({ t: 'power', a: 'shutdown' }));
   check('power is acknowledged', (await c.next()).t === 'done');
+  c.send(frame(99, Buffer.from([1, 2, 3])));
+  c.send(js({ t: 'volume' }));
+  const v = await c.next();
+  check('an unknown kind is skipped, and the volume can be read', v.t === 'volume' && v.v === 0.5 && v.mute === false);
+  c.send(js({ t: 'volume', v: 0.25, mute: true }));
+  check('the volume can be changed', JSON.stringify(await c.next()) === '{"mute":true,"t":"volume","v":0.25}');
+  c.send(js({ t: 'timer', a: 'shutdown', secs: 3600, force: true }));
+  const tm = await c.next();
+  check('a timer is set', tm.a === 'shutdown' && tm.left > 3590);
+  const again = await open(info);
+  again.send(js({ t: 'hello', id: me.id, key: me.key }));
+  check('a phone that connects later sees it', (await again.next()).pc.timer.a === 'shutdown');
+  again.end();
+  c.send(js({ t: 'timer' }));
+  check('and it can be cancelled', !(await c.next()).a);
+  c.send(js({ t: 'timer', a: 'sleep', secs: 1 })); await c.next(); await sleep(2300);
+  check('a timer goes off once', out.split('timer Sleep').length === 2);
   const t0 = performance.now(); c.send(js({ t: 'ping' })); await c.next();
   console.log(`      ping ${(performance.now() - t0).toFixed(1)} ms`);
+  await sleep(100);
   const phones = (await local({ cmd: 'status' })).phones;
   check('the PC shows one connected phone', phones.length === 1 && phones[0].connected && phones[0].name === 'هاتفي');
 

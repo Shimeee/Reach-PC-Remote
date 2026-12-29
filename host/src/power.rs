@@ -1,7 +1,8 @@
 //! Lock, sleep, restart and shut down.
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::*;
 use windows::Win32::System::Power::*;
@@ -9,7 +10,7 @@ use windows::Win32::System::RemoteDesktop::{WTSDisconnectSession, WTSGetActiveCo
 use windows::Win32::System::Shutdown::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Lock,
@@ -42,7 +43,8 @@ pub fn stay_awake(connected: std::sync::mpsc::Receiver<bool>) {
     });
 }
 
-pub fn run(action: Action, force: bool) -> Result<()> {
+/// With a `wait`, Windows tells whoever is at the PC and counts down that many seconds.
+pub fn run(action: Action, force: bool, wait: u32) -> Result<()> {
     unsafe {
         match action {
             Action::Lock => {
@@ -65,8 +67,8 @@ pub fn run(action: Action, force: bool) -> Result<()> {
                 // Without force an app with unsaved work can still ask about it.
                 let r = InitiateSystemShutdownExW(
                     None,
-                    None,
-                    0,
+                    if wait > 0 { w!("The timer set from your phone is up.") } else { PCWSTR::null() },
+                    wait,
                     force,
                     restart,
                     SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED,
@@ -78,6 +80,14 @@ pub fn run(action: Action, force: bool) -> Result<()> {
             }
         }
         Ok(())
+    }
+}
+
+/// Stops a countdown that Windows has already started.
+pub fn stop_countdown() -> Result<()> {
+    unsafe {
+        allow_shutdown()?;
+        AbortSystemShutdownW(None).context("stop the countdown")
     }
 }
 
