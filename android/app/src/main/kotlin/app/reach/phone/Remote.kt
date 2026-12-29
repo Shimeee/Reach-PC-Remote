@@ -23,6 +23,8 @@ data class Planned(val action: String, val at: Long) {
     fun minutes(now: Long) = ((at - now + 59_999) / 60_000).coerceAtLeast(0)
 }
 
+class Shared(val files: List<android.net.Uri>, val text: String?)
+
 /** Everything the screens show and do. State changes only on the main thread. */
 class Remote(private val app: Application) {
     private val main = Handler(Looper.getMainLooper())
@@ -53,6 +55,7 @@ class Remote(private val app: Application) {
     var listen by mutableStateOf(vault.listen)
         private set
     private var sound: SoundLink? = null
+    private val version = app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
     private var hasSound = false
     /** The PC's own volume from 0 to 1, null until it said so. */
     var volume by mutableStateOf<Float?>(null)
@@ -67,6 +70,12 @@ class Remote(private val app: Application) {
     /** A restart or shutdown Windows only allows by force, waiting for a yes. */
     var force by mutableStateOf<String?>(null)
     private var asked = ""
+    val browser = Browser { pc }
+    val clip = Clip(app) { pc }
+    var filesOpen by mutableStateOf(false)
+        private set
+    /** What another app shared, waiting for a yes. */
+    var shared by mutableStateOf<Shared?>(null)
     /** Ctrl, Alt, Shift and Win stay armed until the next key. */
     val mods = mutableStateListOf<String>()
 
@@ -83,6 +92,24 @@ class Remote(private val app: Application) {
     fun toggleWatch() {
         watch = !watch
         vault.watch = watch
+    }
+
+    // ---- files ----
+
+    fun showFiles(on: Boolean) {
+        filesOpen = on
+        if (!on) browser.reset()
+    }
+
+    /** After the owner said yes to what another app shared. */
+    fun sendShared() {
+        val s = shared ?: return
+        shared = null
+        s.text?.let(clip::toPc)
+        if (s.files.isNotEmpty()) {
+            Transfers.send(app, s.files)
+            showFiles(true)
+        }
     }
 
     // ---- pairing ----
@@ -119,6 +146,8 @@ class Remote(private val app: Application) {
 
     fun forget() {
         disconnect()
+        Transfers.dropAll()
+        browser.reset()
         vault.save(null)
         pc = null
     }
@@ -177,7 +206,7 @@ class Remote(private val app: Application) {
                     this@Remote.pc = pc
                     vault.save(pc)
                     link = Link.On
-                    notice = null
+                    notice = if (older(info.optString("version"), version)) "Update Reach on the PC too. It still runs an older version." else null
                     hasSound = info.optBoolean("audio")
                     plan(info.optJSONObject("timer"))
                     if (listen) openSound()

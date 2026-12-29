@@ -55,13 +55,14 @@ import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-private val Ink = Color(0xFF14171A)
-private val Card = Color(0xFF1D2125)
-private val Line = Color(0xFF2E3439)
-private val Paper = Color(0xFFECEEE9)
-private val Soft = Color(0xFF98A2A6)
-private val Go = Color(0xFF5FD6BF)
+val Ink = Color(0xFF14171A)
+val Card = Color(0xFF1D2125)
+val Line = Color(0xFF2E3439)
+val Paper = Color(0xFFECEEE9)
+val Soft = Color(0xFF98A2A6)
+val Go = Color(0xFF5FD6BF)
 private val OnGo = Color(0xFF06231E)
+val Amber = Color(0xFFFFC46B)
 
 @Composable
 fun ReachApp(r: Remote) {
@@ -76,8 +77,22 @@ fun ReachApp(r: Remote) {
             Box(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
                 when {
                     r.pc == null -> PairScreen(r)
+                    r.filesOpen -> FilesScreen(r)
                     r.link == Link.On -> RemoteScreen(r)
                     else -> HomeScreen(r)
+                }
+                val s = r.shared
+                if (s != null && r.pc != null) {
+                    val what = when {
+                        s.files.size == 1 -> "this file"
+                        s.files.isNotEmpty() -> "${s.files.size} files"
+                        else -> "this text"
+                    }
+                    Confirm(
+                        "Send $what to ${r.pc?.name}?",
+                        if (s.files.isNotEmpty()) "It goes to the Downloads folder on the PC." else "It goes to the PC's clipboard, ready to paste there.",
+                        "Send", { r.shared = null }, r::sendShared,
+                    )
                 }
             }
         }
@@ -144,6 +159,7 @@ private fun HomeScreen(r: Remote) {
                 { r.connect() }, Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(12.dp),
             ) { Text("Connect", fontSize = 17.sp) }
             Wide("Turn on the PC", Modifier.padding(top = 10.dp)) { r.wake() }
+            Wide("Files", Modifier.padding(top = 10.dp)) { r.showFiles(true) }
             Notice(r)
             Text("Pointer speed", Modifier.padding(top = 36.dp), color = Soft)
             Slider(r.speed, r::changeSpeed, valueRange = 0.4f..2.5f, modifier = Modifier.semantics { contentDescription = "Pointer speed" })
@@ -203,7 +219,7 @@ private fun RemoteScreen(r: Remote) {
 
     val screenIcon = @Composable { Icon(R.drawable.ic_screen, "PC screen", r.watch) { r.toggleWatch() } }
     val keyboardIcon = @Composable { Icon(R.drawable.ic_keyboard, "Keyboard", keyboard) { keyboard = !keyboard } }
-    val soundIcon = @Composable { Icon(R.drawable.ic_sound, "Sound and shortcuts", r.listen) { media = !media } }
+    val soundIcon = @Composable { Icon(R.drawable.ic_more, "Sound, files and shortcuts", r.listen) { media = !media } }
     val powerIcon = @Composable {
         Box {
             Icon(R.drawable.ic_power, "Power") { menu = true }
@@ -368,7 +384,7 @@ private class Shortcut(val label: String, val key: String, vararg val mods: Stri
 
 private val shortcuts = listOf(
     Shortcut("Show desktop", "d", "win"), Shortcut("Switch window", "tab", "alt"),
-    Shortcut("All windows", "tab", "win"), Shortcut("Files", "e", "win"),
+    Shortcut("All windows", "tab", "win"), Shortcut("File Explorer", "e", "win"),
     Shortcut("Save screenshot", "printscreen", "win"), Shortcut("Task Manager", "esc", "ctrl", "shift"),
     Shortcut("Close window", "f4", "alt"),
 )
@@ -407,6 +423,12 @@ private fun MediaPanel(r: Remote, close: () -> Unit) {
                 Toggle(r.listen, "Sound on this phone") { r.toggleListen() }
             }
             FlowRow(Modifier.fillMaxWidth().padding(top = 16.dp), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(6.dp)) {
+                Choice("Files", false) { r.showFiles(true) }
+                Choice("Copy PC's clipboard here", false) { r.clip.toPhone() }
+                Choice("Send my clipboard to the PC", false) { r.clip.toPc() }
+            }
+            Text("Shortcuts", Modifier.padding(top = 16.dp), color = Soft, fontSize = 13.sp)
+            FlowRow(Modifier.fillMaxWidth().padding(top = 8.dp), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(6.dp)) {
                 shortcuts.forEach { s -> Choice(s.label, false) { r.shortcut(s.key, *s.mods) } }
             }
         }
@@ -510,7 +532,7 @@ private fun PcScreen(r: Remote, modifier: Modifier, before: () -> Unit) {
 }
 
 @Composable
-private fun Icon(@DrawableRes id: Int, label: String, on: Boolean = false, onClick: () -> Unit) = IconButton(
+fun Icon(@DrawableRes id: Int, label: String, on: Boolean = false, onClick: () -> Unit) = IconButton(
     onClick, Modifier.size(48.dp).clip(CircleShape).background(if (on) Color(0xFF24463F) else Color.Transparent),
 ) { androidx.compose.material3.Icon(painterResource(id), label, tint = if (on) Go else Paper) }
 

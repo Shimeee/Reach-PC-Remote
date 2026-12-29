@@ -20,8 +20,8 @@ android {
         applicationId = "app.reach.phone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.0"
+        versionCode = 5
+        versionName = "0.4.0"
     }
     signingConfigs {
         if (signing.containsKey("storeFile")) create("release") {
@@ -54,4 +54,6 @@ dependencies {
     // Reads the QR code; the camera view comes with it.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
+    // The real one; the copy for tests on the PC has no code in it.
+    testImplementation("org.json:json:20240303")
 }

@@ -193,4 +193,24 @@ class LogicTest {
         val p = Planned("sleep", 100_000)
         assertEquals(listOf(false, true, true, false), listOf(90_000L, 96_000L, 150_000L, 170_000L).map(p::isUp))
     }
+
+    @Test fun sizesReadWell() {
+        assertEquals(
+            listOf("0 B", "1023 B", "1.0 KB", "9.8 KB", "1.0 MB", "200 MB", "4.7 GB", "1.0 TB"),
+            listOf(0L, 1023, 1024, 10_000, 1_048_576, 209_715_200, 5_000_000_000, 1L shl 40).map(::sizeText),
+        )
+    }
+
+    @Test fun versionsCompareAsNumbers() {
+        assertTrue(older("", "0.4.0") && older("0.3.0", "0.4.0") && older("0.9.9", "0.10.0"))
+        assertTrue(!older("0.4.0", "0.4.0") && !older("1.0", "0.4.0") && !older("0.4.0", "0.4"))
+    }
+
+    @Test fun folderAnswersBecomePaths() {
+        val a = org.json.JSONObject("""{"items":[{"n":"صور","d":true},{"n":"a.txt","s":5000000000,"m":7},{"n":"Drive (C:)","p":"C:\\","d":true}]}""")
+        val got = Item.all(a, "D:\\")
+        assertEquals(listOf("D:\\صور", "D:\\a.txt", "C:\\"), got.map { it.path })
+        assertEquals(5_000_000_000, got[1].size)
+        assertEquals("D:\\x\\صور", Item.all(a, "D:\\x")[0].path)
+    }
 }

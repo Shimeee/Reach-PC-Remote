@@ -323,7 +323,21 @@ fn put(dir: &Path, name: &str, size: i64, id: &str, line: &mut Line) -> Result<O
         match m["t"].as_str() {
             Some("ping") => line.say(&json!({"t": "pong"}))?,
             Some("end") => {
-                f.sync_all()?;
+                // A slow disk may need a while for a big file: the phone must not think
+                // the PC is gone.
+                std::thread::scope(|t| {
+                    let sync = t.spawn(|| f.sync_all());
+                    let since = std::time::Instant::now();
+                    let mut told = 0;
+                    while !sync.is_finished() {
+                        std::thread::sleep(Duration::from_millis(5));
+                        if since.elapsed().as_secs() / 5 > told {
+                            told += 1;
+                            line.say(&json!({"t": "pong"}))?;
+                        }
+                    }
+                    sync.join().map_err(|_| io::Error::other("sync"))?
+                })?;
                 drop(f);
                 if m["size"].as_u64() != Some(have) {
                     let _ = fs::remove_file(&part);
