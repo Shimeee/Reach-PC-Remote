@@ -1,10 +1,14 @@
+#[allow(dead_code)] // used by the screen stream, which comes next
 mod capture;
 mod desktop;
+mod input;
+mod local;
+mod net;
+mod power;
 mod service;
-mod spike;
+mod setup;
+mod store;
 mod util;
-
-use std::path::Path;
 
 use windows::Win32::UI::HiDpi::*;
 
@@ -16,12 +20,18 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["service"] => service::run(),
-        ["agent"] => spike::agent(),
-        ["spike"] => spike::guide(),
-        ["spike-install"] => spike::install(),
-        ["spike-remove", out] => spike::remove(Path::new(out)),
+        ["agent"] => net::run(net::Mode::installed()),
+        // Development: own folder, port and pipe; input and power are only logged.
+        ["agent", "--dev", dir] => net::run(net::Mode::dev(dir)),
+        ["install"] => setup::install(),
+        ["uninstall"] => setup::uninstall(),
+        ["pair"] => local::request(local::PIPE, r#"{"cmd":"pair"}"#).map(|r| println!("{r}")),
+        ["status"] => local::request(local::PIPE, r#"{"cmd":"status"}"#).map(|r| println!("{r}")),
+        ["dev-pair"] => {
+            local::request(local::DEV_PIPE, r#"{"cmd":"pair"}"#).map(|r| println!("{r}"))
+        }
         _ => {
-            eprintln!("usage: reach-host spike");
+            eprintln!("usage: reach-host install | uninstall | pair | status");
             std::process::exit(2);
         }
     };

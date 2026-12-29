@@ -1,0 +1,403 @@
+//! The network side: TLS on one TCP port, one short frame per message.
+//!
+//! Frame: u32 big-endian length, then one kind byte and the payload.
+//! A connection must pair (one-time token) or say hello (saved key) first.
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, Semaphore};
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+use crate::input::{self, Button, Event, Mod};
+use crate::store::{self, Store};
+use crate::util::{exe_dir, log};
+use crate::{local, power};
+
+pub const PORT: u16 = 47820;
+pub const LOG: &str = "agent.log";
+const PAIRING_TIME: Duration = Duration::from_secs(180);
+const KIND_JSON: u8 = 1;
+const KIND_MOVE: u8 = 2;
+const KIND_SCROLL: u8 = 3;
+
+pub struct Mode {
+    dir: PathBuf,
+    port: u16,
+    pub pipe: &'static str,
+    pub dev: bool,
+}
+
+impl Mode {
+    pub fn installed() -> Self {
+        Mode { dir: exe_dir().join("data"), port: PORT, pipe: local::PIPE, dev: false }
+    }
+    /// The development agent is only reachable from this PC.
+    fn bind(&self) -> Ipv4Addr {
+        if self.dev { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }
+    }
+    pub fn dev(dir: &str) -> Self {
+        Mode { dir: dir.into(), port: PORT + 1, pipe: local::DEV_PIPE, dev: true }
+    }
+}
+
+struct Pairing {
+    token: String,
+    until: Instant,
+}
+
+pub struct Shared {
+    pub mode: Mode,
+    store: Mutex<Store>,
+    pairing: Mutex<Option<Pairing>>,
+    connected: Mutex<Vec<String>>,
+    fingerprint: String,
+    input: Sender<Event>,
+    /// Announces the id of a phone that was just removed.
+    removed: broadcast::Sender<String>,
+}
+
+/// ring builds without extra tools. Its only drawback here: no post-quantum keys.
+#[allow(deprecated)]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn run(mode: Mode) -> Result<()> {
+    let store = Store::open(&mode.dir)?;
+    let id = store.identity()?;
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![id.cert], id.key)?;
+    let shared = Arc::new(Shared {
+        input: input::start(mode.dev),
+        store: Mutex::new(store),
+        pairing: Mutex::new(None),
+        connected: Mutex::new(Vec::new()),
+        fingerprint: id.fingerprint,
+        removed: broadcast::channel(8).0,
+        mode,
+    });
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(
+        async move {
+            let listener = TcpListener::bind((shared.mode.bind(), shared.mode.port))
+                .await
+                .with_context(|| format!("port {}", shared.mode.port))?;
+            log(LOG, &format!("listening on port {}", shared.mode.port));
+            tokio::spawn(local::serve(shared.clone()));
+            accept(listener, TlsAcceptor::from(Arc::new(tls)), shared).await
+        },
+    )
+}
+
+async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) -> Result<()> {
+    // Strangers can hold at most this many connections, and only briefly.
+    let strangers = Arc::new(Semaphore::new(16));
+    loop {
+        let (tcp, from) = match listener.accept().await {
+            Ok(x) => x,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let Ok(slot) = strangers.clone().try_acquire_owned() else { continue };
+        let (tls, shared) = (tls.clone(), shared.clone());
+        tokio::spawn(async move {
+            let hello = timeout(Duration::from_secs(10), greet(tcp, &tls, &shared)).await;
+            drop(slot);
+            match hello {
+                Ok(Ok(Some((stream, id)))) => {
+                    lock(&shared.connected).push(id.clone());
+                    let end = session(stream, &id, &shared).await;
+                    let mut c = lock(&shared.connected);
+                    if let Some(i) = c.iter().position(|x| *x == id) {
+                        c.swap_remove(i);
+                    }
+                    drop(c);
+                    let _ = shared.input.send(Event::ReleaseAll);
+                    if let Err(e) = end {
+                        log(LOG, &format!("{from}: {e:#}"));
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => log(LOG, &format!("{from} rejected: {e:#}")),
+                Err(_) => log(LOG, &format!("{from} rejected: too slow")),
+            }
+        });
+    }
+}
+
+type Stream = tokio_rustls::server::TlsStream<TcpStream>;
+
+/// Returns the stream once the phone proved who it is; None after pairing,
+/// because the phone then connects again with its new key.
+async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(Stream, String)>> {
+    tcp.set_nodelay(true)?;
+    let mut stream = tls.accept(tcp).await?;
+    let (kind, body) = read_frame(&mut stream, 4096).await?;
+    if kind != KIND_JSON {
+        bail!("no greeting");
+    }
+    let m: Value = serde_json::from_slice(&body)?;
+    let field = |k: &str| m[k].as_str().unwrap_or_default();
+    let reply = match field("t") {
+        "pair" => {
+            let ok = {
+                // One try per code, right or wrong, so it cannot be guessed.
+                let code = lock(&s.pairing).take();
+                code.is_some_and(|p| {
+                    p.until > Instant::now() && store::same(&p.token, field("token"))
+                })
+            };
+            if ok {
+                let (id, key) = lock(&s.store).add(field("name"))?;
+                log(LOG, &format!("paired phone {id}"));
+                json!({"t": "paired", "id": id, "key": key, "pc": pc_info(s)})
+            } else {
+                json!({"t": "denied", "why": "code"})
+            }
+        }
+        "hello" => {
+            let known = lock(&s.store).check(field("id"), field("key")).map(|p| p.id.clone());
+            if let Some(id) = known {
+                send_json(&mut stream, &json!({"t": "welcome", "pc": pc_info(s)})).await?;
+                return Ok(Some((stream, id)));
+            }
+            json!({"t": "denied", "why": "unknown"})
+        }
+        _ => bail!("unknown greeting"),
+    };
+    send_json(&mut stream, &reply).await?;
+    let _ = stream.shutdown().await;
+    Ok(None)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+enum Msg {
+    Ping,
+    Button { b: Button, down: bool },
+    Key { k: String, #[serde(default)] mods: Vec<Mod> },
+    Text { s: String },
+    Power { a: power::Action },
+}
+
+async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
+    let mut removed = s.removed.subscribe();
+    if !lock(&s.store).phones.iter().any(|p| p.id == id) {
+        return Ok(());
+    }
+    loop {
+        // The phone pings every 5 seconds; silence means it is gone.
+        let frame = tokio::select! {
+            f = timeout(Duration::from_secs(20), read_frame(&mut stream, 64 * 1024)) => f,
+            gone = removed.recv() => {
+                if gone.is_ok_and(|g| g != id) { continue; }
+                return Ok(());
+            }
+        };
+        let (kind, body) = match frame {
+            Ok(Ok(f)) => f,
+            Ok(Err(_)) => return Ok(()), // hung up
+            Err(_) => bail!("the phone went silent"),
+        };
+        match (kind, &body[..]) {
+            (KIND_MOVE, &[a, b, c, d]) => {
+                let _ = s.input.send(Event::Move(i16::from_be_bytes([a, b]), i16::from_be_bytes([c, d])));
+            }
+            (KIND_SCROLL, &[a, b, c, d]) => {
+                let _ = s.input.send(Event::Scroll(i16::from_be_bytes([a, b]), i16::from_be_bytes([c, d])));
+            }
+            (KIND_JSON, body) => {
+                // An unknown message comes from a newer app; tell it, keep going.
+                let reply = match serde_json::from_slice::<Msg>(body) {
+                    Ok(m) => handle(m, s),
+                    Err(_) => Some(json!({"t": "error", "why": "unsupported"})),
+                };
+                if let Some(r) = reply {
+                    send_json(&mut stream, &r).await?;
+                }
+            }
+            _ => bail!("bad message kind {kind}"),
+        }
+    }
+}
+
+fn handle(m: Msg, s: &Shared) -> Option<Value> {
+    let event = match m {
+        Msg::Ping => return Some(json!({"t": "pong"})),
+        Msg::Button { b, down } => Event::Button(b, down),
+        Msg::Text { s } => Event::Text(s),
+        Msg::Key { k, mods } => match input::key_by_name(&k) {
+            Some(vk) => Event::Key(vk, mods),
+            None => return Some(json!({"t": "error", "why": "key"})),
+        },
+        Msg::Power { a } => {
+            log(LOG, &format!("power: {a:?}"));
+            if s.mode.dev {
+                println!("power {a:?}");
+                return Some(json!({"t": "done"}));
+            }
+            return Some(match power::run(a) {
+                Ok(()) => json!({"t": "done"}),
+                Err(e) => {
+                    log(LOG, &format!("power failed: {e:#}"));
+                    json!({"t": "error", "why": "power"})
+                }
+            });
+        }
+    };
+    let _ = s.input.send(event);
+    None
+}
+
+async fn read_frame(r: &mut (impl AsyncRead + Unpin), max: usize) -> Result<(u8, Vec<u8>)> {
+    let len = r.read_u32().await? as usize;
+    if len == 0 || len > max {
+        bail!("bad frame length {len}");
+    }
+    let mut buf = vec![0; len];
+    r.read_exact(&mut buf).await?;
+    let kind = buf.remove(0);
+    Ok((kind, buf))
+}
+
+async fn send_json(w: &mut (impl AsyncWrite + Unpin), v: &Value) -> Result<()> {
+    let body = serde_json::to_vec(v)?;
+    let mut out = Vec::with_capacity(body.len() + 5);
+    out.extend((body.len() as u32 + 1).to_be_bytes());
+    out.push(KIND_JSON);
+    out.extend(body);
+    w.write_all(&out).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+fn pc_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
+}
+
+fn pc_info(s: &Shared) -> Value {
+    let nets = networks().unwrap_or_default();
+    json!({
+        "name": pc_name(),
+        "port": s.mode.port,
+        "addrs": nets.iter().map(|n| n.0.to_string()).collect::<Vec<_>>(),
+        "macs": nets.iter().filter_map(|n| n.1.clone()).collect::<Vec<_>>(),
+    })
+}
+
+/// What the tray app shows. The code is only there while pairing is open.
+pub fn status(s: &Shared) -> Value {
+    let pairing = {
+        let mut p = lock(&s.pairing);
+        if p.as_ref().is_some_and(|p| p.until <= Instant::now()) {
+            *p = None;
+        }
+        p.as_ref().map(|p| {
+            let left = p.until.saturating_duration_since(Instant::now()).as_secs();
+            json!({"code": code(s, &p.token), "seconds": left})
+        })
+    };
+    let connected = lock(&s.connected).clone();
+    let phones: Vec<Value> = lock(&s.store)
+        .phones
+        .iter()
+        .map(|p| json!({"id": p.id, "name": p.name, "connected": connected.contains(&p.id)}))
+        .collect();
+    json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "pc": pc_info(s), "phones": phones, "pairing": pairing})
+}
+
+pub fn open_pairing(s: &Shared) -> Result<()> {
+    let token = store::random(24)?;
+    *lock(&s.pairing) = Some(Pairing { token, until: Instant::now() + PAIRING_TIME });
+    Ok(())
+}
+
+pub fn remove_phone(s: &Shared, id: &str) -> Result<()> {
+    lock(&s.store).remove(id)?;
+    let _ = s.removed.send(id.to_string());
+    log(LOG, &format!("removed phone {id}"));
+    Ok(())
+}
+
+/// The text inside the QR code. Everything in it is URL-safe except the name.
+fn code(s: &Shared, token: &str) -> String {
+    let addrs: Vec<String> =
+        networks().unwrap_or_default().iter().map(|n| n.0.to_string()).collect();
+    format!(
+        "reach://pair?v=1&a={}&p={}&f={}&t={token}",
+        addrs.join(","),
+        s.mode.port,
+        s.fingerprint
+    )
+}
+
+/// IPv4 addresses of real networks (those with a gateway first) and the MAC of
+/// each network card, which the phone needs to wake the PC.
+fn networks() -> Result<Vec<(Ipv4Addr, Option<String>)>> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    let mut size = 32 * 1024u32;
+    let mut out = Vec::new();
+    unsafe {
+        let mut buf;
+        loop {
+            buf = vec![0u64; size as usize / 8 + 1];
+            let r = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+            match r {
+                0 => break,
+                111 => continue, // the buffer was too small, `size` is updated
+                e => return Err(anyhow!("GetAdaptersAddresses {e}")),
+            }
+        }
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while let Some(a) = p.as_ref() {
+            p = a.Next;
+            let gateway = !a.FirstGatewayAddress.is_null();
+            let desc = a.Description.to_string().unwrap_or_default();
+            // Virtual switches without a way out are no use to a phone.
+            if a.OperStatus != IfOperStatusUp || !(gateway || desc.contains("Tailscale")) {
+                continue;
+            }
+            let mac = (a.PhysicalAddressLength == 6).then(|| {
+                a.PhysicalAddress[..6].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+            });
+            let mut u = a.FirstUnicastAddress;
+            while let Some(addr) = u.as_ref() {
+                u = addr.Next;
+                let sa = &*(addr.Address.lpSockaddr as *const SOCKADDR_IN);
+                let ip = Ipv4Addr::from(sa.sin_addr.S_un.S_addr.to_ne_bytes());
+                if !ip.is_loopback() && !ip.is_link_local() {
+                    out.push((gateway, ip, mac.clone()));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|x| !x.0);
+    Ok(out.into_iter().map(|x| (x.1, x.2)).collect())
+}
