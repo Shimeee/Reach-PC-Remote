@@ -172,13 +172,22 @@ class Session(private val pc: Pc, private val events: Events) {
 
     private fun write() {
         val ping = frame(JSONObject().put("t", "ping"))
+        // By the clock, not only when idle: the PC answers nothing but pings, and
+        // without an answer for 15 seconds the reader takes the PC for gone.
+        var pingAt = now() + PING_MS
         try {
             while (!over) {
                 val next = synchronized(lock) {
-                    if (queue.isEmpty() && dx == 0 && dy == 0) lock.wait(5000)
+                    val left = pingAt - now()
+                    if (queue.isEmpty() && dx == 0 && dy == 0 && left > 0) lock.wait(left)
                     if (over) return
-                    queue.removeFirstOrNull() ?: takeMove() ?: ping
-                }
+                    if (now() >= pingAt) {
+                        pingAt = now() + PING_MS
+                        ping
+                    } else {
+                        queue.removeFirstOrNull() ?: takeMove()
+                    }
+                } ?: continue
                 socket?.outputStream?.write(next)
             }
         } catch (_: IOException) {
@@ -216,7 +225,11 @@ class Session(private val pc: Pc, private val events: Events) {
         if (s != null) Thread { runCatching { s.close() } }.start()
     }
 
+    private fun now() = System.nanoTime() / 1_000_000
+
     companion object {
+        private const val PING_MS = 5000L
+
         fun pair(kind: Int, a: Int, b: Int): ByteArray {
             fun fit(v: Int) = v.coerceIn(-32768, 32767).toShort()
             return frame(kind, ByteBuffer.allocate(4).putShort(fit(a)).putShort(fit(b)).array())

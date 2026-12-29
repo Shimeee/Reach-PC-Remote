@@ -11,7 +11,6 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -36,32 +35,25 @@ class TouchpadView(context: Context, out: Touchpad.Out) : View(context) {
 
     init { contentDescription = "Touchpad" }
 
-    @SuppressLint("ClickableViewAccessibility") // clicks go to the PC, not to this view
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        when (e.actionMasked) {
-            MotionEvent.ACTION_CANCEL -> { fingers = emptyList(); pad.cancel() }
-            else -> {
-                val left = when (e.actionMasked) {
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> e.actionIndex
-                    else -> -1
-                }
-                fingers = (0 until e.pointerCount).filter { it != left }
-                    .map { Touchpad.Finger(e.getPointerId(it), e.getX(it), e.getY(it)) }
-                pad.update(fingers, e.eventTime)
-            }
-        }
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
-            parent?.requestDisallowInterceptTouchEvent(true)
-            postDelayed(hold, Touchpad.HOLD_MS + 10)
-        }
-        if (fingers.isEmpty()) removeCallbacks(hold)
+    /** All fingers that are on this surface now; an empty list means all lifted. */
+    fun touch(now: List<Touchpad.Finger>, time: Long) {
+        val first = fingers.isEmpty() && now.isNotEmpty()
+        fingers = now
+        pad.update(now, time)
+        if (first) postDelayed(hold, Touchpad.HOLD_MS + 10)
+        if (now.isEmpty()) removeCallbacks(hold)
         invalidate()
-        return true
+    }
+
+    fun cancel() {
+        removeCallbacks(hold)
+        fingers = emptyList()
+        pad.cancel()
+        invalidate()
     }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(hold)
-        pad.cancel()
+        cancel()
         super.onDetachedFromWindow()
     }
 

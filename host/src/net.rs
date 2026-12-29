@@ -35,18 +35,20 @@ pub struct Mode {
     port: u16,
     pub pipe: &'static str,
     pub dev: bool,
+    locked: bool,
 }
 
 impl Mode {
     pub fn installed() -> Self {
-        Mode { dir: exe_dir().join("data"), port: PORT, pipe: local::PIPE, dev: false }
+        Mode { dir: exe_dir().join("data"), port: PORT, pipe: local::PIPE, dev: false, locked: false }
     }
     /// The development agent is only reachable from this PC.
     fn bind(&self) -> Ipv4Addr {
         if self.dev { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }
     }
     pub fn dev(dir: &str) -> Self {
-        Mode { dir: dir.into(), port: PORT + 1, pipe: local::DEV_PIPE, dev: true }
+        let locked = std::env::var_os("REACH_DEV_LOCKED").is_some();
+        Mode { dir: dir.into(), port: PORT + 1, pipe: local::DEV_PIPE, dev: true, locked }
     }
 }
 
@@ -62,6 +64,7 @@ pub struct Shared {
     connected: Mutex<Vec<String>>,
     fingerprint: String,
     input: Sender<Event>,
+    awake: Sender<bool>,
     /// Announces the id of a phone that was just removed.
     removed: broadcast::Sender<String>,
 }
@@ -85,7 +88,12 @@ pub fn run(mode: Mode) -> Result<()> {
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(vec![id.cert], id.key)?;
+    let (awake, connected) = std::sync::mpsc::channel();
+    if !mode.dev {
+        power::stay_awake(connected);
+    }
     let shared = Arc::new(Shared {
+        awake,
         input: input::start(mode.dev),
         store: Mutex::new(store),
         pairing: Mutex::new(None),
@@ -125,11 +133,13 @@ async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) ->
             match hello {
                 Ok(Ok(Some((stream, id)))) => {
                     lock(&shared.connected).push(id.clone());
+                    let _ = shared.awake.send(true);
                     let end = session(stream, &id, &shared).await;
                     let mut c = lock(&shared.connected);
                     if let Some(i) = c.iter().position(|x| *x == id) {
                         c.swap_remove(i);
                     }
+                    let _ = shared.awake.send(!c.is_empty());
                     drop(c);
                     let _ = shared.input.send(Event::ReleaseAll);
                     if let Err(e) = end {
@@ -196,7 +206,11 @@ enum Msg {
     Button { b: Button, down: bool },
     Key { k: String, #[serde(default)] mods: Vec<Mod> },
     Text { s: String },
-    Power { a: power::Action },
+    Power {
+        a: power::Action,
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
@@ -204,14 +218,15 @@ async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
     if !lock(&s.store).phones.iter().any(|p| p.id == id) {
         return Ok(());
     }
+    // Finishes only for this phone: a half-read frame must never be dropped
+    // because some other phone was removed.
+    let gone = async { while removed.recv().await.is_ok_and(|g| g != id) {} };
+    tokio::pin!(gone);
     loop {
         // The phone pings every 5 seconds; silence means it is gone.
         let frame = tokio::select! {
             f = timeout(Duration::from_secs(20), read_frame(&mut stream, 64 * 1024)) => f,
-            gone = removed.recv() => {
-                if gone.is_ok_and(|g| g != id) { continue; }
-                return Ok(());
-            }
+            _ = &mut gone => return Ok(()),
         };
         let (kind, body) = match frame {
             Ok(Ok(f)) => f,
@@ -249,14 +264,19 @@ fn handle(m: Msg, s: &Shared) -> Option<Value> {
             Some(vk) => Event::Key(vk, mods),
             None => return Some(json!({"t": "error", "why": "key"})),
         },
-        Msg::Power { a } => {
-            log(LOG, &format!("power: {a:?}"));
+        Msg::Power { a, force } => {
+            log(LOG, &format!("power: {a:?}{}", if force { " forced" } else { "" }));
             if s.mode.dev {
-                println!("power {a:?}");
+                println!("power {a:?}{}", if force { " forced" } else { "" });
+                // Lets the app's "locked" question be tested without a locked PC.
+                if !force && s.mode.locked && matches!(a, power::Action::Shutdown) {
+                    return Some(json!({"t": "error", "why": "locked"}));
+                }
                 return Some(json!({"t": "done"}));
             }
-            return Some(match power::run(a) {
+            return Some(match power::run(a, force) {
                 Ok(()) => json!({"t": "done"}),
+                Err(e) if e.is::<power::Locked>() => json!({"t": "error", "why": "locked"}),
                 Err(e) => {
                     log(LOG, &format!("power failed: {e:#}"));
                     json!({"t": "error", "why": "power"})

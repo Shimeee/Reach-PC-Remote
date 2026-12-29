@@ -194,18 +194,41 @@ private fun RemoteScreen(r: Remote) {
         }
 
         val shape = RoundedCornerShape(18.dp)
-        AndroidView(
-            factory = { c ->
-                TouchpadView(c, object : Touchpad.Out {
-                    override fun move(dx: Int, dy: Int) = r.move(dx, dy)
-                    override fun scroll(v: Int, h: Int) = r.scroll(v, h)
-                    override fun click(button: String) { box?.reset(); r.click(button) }
-                    override fun hold(down: Boolean) { if (down) box?.reset(); r.button("left", down) }
-                })
-            },
-            update = { it.pad.speed = r.speed },
-            modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 12.dp).clip(shape).background(Card).border(1.dp, Line, shape),
-        )
+        var surface by remember { mutableStateOf<TouchpadView?>(null) }
+        Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 12.dp).clip(shape).background(Card).border(1.dp, Line, shape)) {
+            AndroidView(
+                factory = { c ->
+                    TouchpadView(c, object : Touchpad.Out {
+                        override fun move(dx: Int, dy: Int) = r.move(dx, dy)
+                        override fun scroll(v: Int, h: Int) = r.scroll(v, h)
+                        override fun click(button: String) { box?.reset(); r.click(button) }
+                        override fun hold(down: Boolean) { if (down) box?.reset(); r.button("left", down) }
+                    }).also { surface = it }
+                },
+                update = { it.pad.speed = r.speed },
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Touch is read here and not in the view: a view gets nothing while the
+            // first finger is somewhere else, such as holding Left click.
+            Box(
+                Modifier.fillMaxSize().pointerInput(surface) {
+                    val view = surface ?: return@pointerInput
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val e = awaitPointerEvent()
+                                val down = e.changes.filter { it.pressed }
+                                    .map { Touchpad.Finger(it.id.value.toInt(), it.position.x, it.position.y) }
+                                view.touch(down, e.changes.maxOf { it.uptimeMillis })
+                                e.changes.forEach { it.consume() }
+                            }
+                        }
+                    } finally {
+                        view.cancel()
+                    }
+                },
+            )
+        }
 
         Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(8.dp)) {
             MouseButton("Left click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
@@ -236,6 +259,13 @@ private fun RemoteScreen(r: Remote) {
         } else {
             LaunchedEffect(Unit) { box = null; hidden = false }
         }
+    }
+    r.force?.let { a ->
+        val label = if (a == "restart") "Restart" else "Shut down"
+        Confirm(
+            "The PC is locked", "Someone is still signed in. If you go on, their open programs close and unsaved work is lost.",
+            "$label anyway", { r.force = null },
+        ) { r.power(a, forced = true) }
     }
     asking?.let { p ->
         Confirm("${p.label} ${r.pc?.name.orEmpty()}?", p.ask.orEmpty(), p.label, { asking = null }) { r.power(p.action) }

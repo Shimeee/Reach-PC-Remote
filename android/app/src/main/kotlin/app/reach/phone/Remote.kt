@@ -30,6 +30,9 @@ class Remote(private val app: Application) {
         private set
     var speed by mutableFloatStateOf(vault.speed)
         private set
+    /** A restart or shutdown Windows only allows by force, waiting for a yes. */
+    var force by mutableStateOf<String?>(null)
+    private var asked = ""
     /** Ctrl, Alt, Shift and Win stay armed until the next key. */
     val mods = mutableStateListOf<String>()
 
@@ -103,6 +106,7 @@ class Remote(private val app: Application) {
 
     fun disconnect() {
         link = Link.Off
+        force = null
         mods.clear()
         main.removeCallbacksAndMessages(null)
         session?.close()
@@ -148,6 +152,10 @@ class Remote(private val app: Application) {
     }
 
     private fun received(m: JSONObject) {
+        if (m.optString("why") == "locked") {
+            force = asked
+            return
+        }
         if (m.optString("t") == "error") notice = when (m.optString("why")) {
             "power" -> "Windows refused that."
             else -> "The PC runs an older version of Reach. Update it there."
@@ -184,11 +192,13 @@ class Remote(private val app: Application) {
 
     fun toggle(mod: String) { if (!mods.remove(mod)) mods.add(mod) }
 
-    fun power(action: String) {
-        send(JSONObject().put("t", "power").put("a", action))
+    fun power(action: String, forced: Boolean = false) {
+        asked = action
+        force = null
+        send(JSONObject().put("t", "power").put("a", action).put("force", forced))
         if (action != "lock") main.postDelayed({
             // Give Windows a moment to refuse before leaving the screen.
-            if (link == Link.On && notice == null) {
+            if (link == Link.On && notice == null && force == null) {
                 disconnect()
                 notice = mapOf("sleep" to "The PC is going to sleep.", "restart" to "The PC is restarting.")[action]
                     ?: "The PC is shutting down."

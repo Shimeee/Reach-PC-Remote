@@ -98,6 +98,15 @@ try {
   const phones = (await local({ cmd: 'status' })).phones;
   check('the PC shows one connected phone', phones.length === 1 && phones[0].connected && phones[0].name === 'هاتفي');
 
+  // Removing another phone in the middle of a message must not disturb this one.
+  const q3 = new URL((await local({ cmd: 'pair' })).pairing.code).searchParams;
+  const other = await once(info, { t: 'pair', token: q3.get('t'), name: 'Other' });
+  const half = js({ t: 'ping' });
+  c.send(half.subarray(0, 9)); await sleep(100);
+  await local({ cmd: 'remove', id: other.id }); await sleep(100);
+  c.send(half.subarray(9));
+  check('removing another phone leaves this one alone', (await c.next())?.t === 'pong');
+
   await local({ cmd: 'remove', id: me.id });
   await Promise.race([c.closed, sleep(3000).then(() => { throw Error('still connected'); })]);
   check('removing a phone cuts it off', true);

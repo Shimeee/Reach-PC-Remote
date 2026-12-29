@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 fn main() {
     tauri::Builder::default()
+        // Opening Reach again brings up the window of the one already running.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .invoke_handler(tauri::generate_handler![status, setup, pair, remove])
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Open Reach", true, None::<&str>)?;
