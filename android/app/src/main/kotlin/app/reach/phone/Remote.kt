@@ -1,0 +1,198 @@
+package app.reach.phone
+
+import android.app.Application
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class Link { Off, Trying, Waking, On }
+
+/** Everything the screens show and do. State changes only on the main thread. */
+class Remote(private val app: Application) {
+    private val main = Handler(Looper.getMainLooper())
+    private val vault = Vault(app)
+    private var session: Session? = null
+    private var giveUpAt = 0L
+
+    var pc by mutableStateOf(vault.load())
+        private set
+    var link by mutableStateOf(Link.Off)
+        private set
+    var notice by mutableStateOf<String?>(null)
+    var pairing by mutableStateOf(false)
+        private set
+    var speed by mutableFloatStateOf(vault.speed)
+        private set
+    /** Ctrl, Alt, Shift and Win stay armed until the next key. */
+    val mods = mutableStateListOf<String>()
+
+    fun changeSpeed(v: Float) {
+        speed = v
+        vault.speed = v
+    }
+
+    // ---- pairing ----
+
+    fun pair(text: String) {
+        val code = PairCode.parse(text)
+        if (code == null) {
+            notice = "That is not a Reach code. On the PC, open Reach and choose Pair a phone."
+            return
+        }
+        if (pairing) return
+        pairing = true
+        notice = null
+        val name = runCatching { Settings.Global.getString(app.contentResolver, "device_name") }.getOrNull()
+            ?: android.os.Build.MODEL
+        Thread {
+            val result = runCatching { Dial.pair(code, name) }
+            main.post {
+                pairing = false
+                result.onSuccess {
+                    vault.save(it)
+                    pc = it
+                    connect()
+                }.onFailure {
+                    notice = when (it) {
+                        is Denied -> "The PC did not accept this code. Codes work once and for 3 minutes; make a new one."
+                        is WrongPc -> "Another device answered instead of your PC. Make a new code and try again."
+                        else -> "The PC did not answer. Check that this phone is on the same network as the PC."
+                    }
+                }
+            }
+        }.start()
+    }
+
+    fun forget() {
+        disconnect()
+        vault.save(null)
+        pc = null
+    }
+
+    // ---- connection ----
+
+    fun connect() = begin(Link.Trying, 8_000)
+
+    fun wake() {
+        val target = pc ?: return
+        begin(Link.Waking, 180_000)
+        Thread {
+            val sent = runCatching { Wake.send(target.macs) }.getOrDefault(false)
+            if (!sent) main.post {
+                disconnect()
+                notice = "Could not send the power-on signal. Is Wi-Fi on?"
+            }
+        }.start()
+    }
+
+    private fun begin(how: Link, forMs: Long) {
+        if (pc == null) return
+        session?.close()
+        notice = null
+        link = how
+        giveUpAt = now() + forMs
+        dial()
+    }
+
+    fun disconnect() {
+        link = Link.Off
+        mods.clear()
+        main.removeCallbacksAndMessages(null)
+        session?.close()
+        session = null
+    }
+
+    private fun dial() {
+        val target = pc ?: return
+        lateinit var mine: Session
+        // Late news from a session that was already replaced is ignored.
+        fun ui(f: () -> Unit) = main.post { if (session === mine) f() }
+        mine = Session(target, object : Session.Events {
+            override fun up(pc: Pc) { ui { this@Remote.pc = pc; vault.save(pc); link = Link.On; notice = null } }
+            override fun message(m: JSONObject) { ui { received(m) } }
+            override fun down(why: Throwable?) { ui { lost(why) } }
+        })
+        session = mine
+        mine.start()
+    }
+
+    private fun lost(why: Throwable?) {
+        if (link == Link.Off) return
+        if (why is Denied || why is WrongPc) {
+            disconnect()
+            notice = if (why is Denied) "This phone was removed on the PC. Pair it again."
+            else "Another device answered at your PC's address."
+            return
+        }
+        if (link == Link.On) {
+            // A short network drop: come back by itself.
+            link = Link.Trying
+            mods.clear()
+            giveUpAt = now() + 20_000
+        }
+        if (now() < giveUpAt) {
+            main.postDelayed({ if (link != Link.Off) dial() }, 1000)
+        } else {
+            val woke = link == Link.Waking
+            disconnect()
+            notice = if (woke) "The PC did not wake up. Check that Wake on LAN is on in its BIOS."
+            else "The PC is not answering. If it is off, turn it on from here."
+        }
+    }
+
+    private fun received(m: JSONObject) {
+        if (m.optString("t") == "error") notice = when (m.optString("why")) {
+            "power" -> "Windows refused that."
+            else -> "The PC runs an older version of Reach. Update it there."
+        }
+    }
+
+    private fun now() = android.os.SystemClock.elapsedRealtime()
+
+    // ---- actions ----
+
+    private fun send(o: JSONObject) { session?.takeIf { link == Link.On }?.send(frame(o)) }
+
+    fun move(dx: Int, dy: Int) { session?.takeIf { link == Link.On }?.move(dx, dy) }
+    fun scroll(v: Int, h: Int) { session?.takeIf { link == Link.On }?.send(Session.pair(SCROLL_FRAME, v, h)) }
+    fun button(b: String, down: Boolean) = send(JSONObject().put("t", "button").put("b", b).put("down", down))
+    fun click(b: String) { button(b, true); button(b, false) }
+
+    fun key(name: String) {
+        send(JSONObject().put("t", "key").put("k", name).put("mods", JSONArray(mods.toList())))
+        mods.clear()
+    }
+
+    /** Returns true when the letter was used as a shortcut, such as Ctrl+C. */
+    fun type(edit: Edit): Boolean {
+        val c = edit.text.singleOrNull()
+        if (mods.isNotEmpty() && edit.backspaces == 0 && c != null && (c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9')) {
+            key(c.lowercase())
+            return true
+        }
+        repeat(edit.backspaces) { key("backspace") }
+        if (edit.text.isNotEmpty()) send(JSONObject().put("t", "text").put("s", edit.text))
+        return false
+    }
+
+    fun toggle(mod: String) { if (!mods.remove(mod)) mods.add(mod) }
+
+    fun power(action: String) {
+        send(JSONObject().put("t", "power").put("a", action))
+        if (action != "lock") main.postDelayed({
+            // Give Windows a moment to refuse before leaving the screen.
+            if (link == Link.On && notice == null) {
+                disconnect()
+                notice = mapOf("sleep" to "The PC is going to sleep.", "restart" to "The PC is restarting.")[action]
+                    ?: "The PC is shutting down."
+            }
+        }, 1200)
+    }
+}

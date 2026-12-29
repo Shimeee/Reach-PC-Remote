@@ -162,3 +162,33 @@ fn elevated(exe: &std::path::Path, args: &str) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Draws the path the way the page does and reads it back like a phone would.
+    #[test]
+    fn the_code_on_screen_can_be_scanned() {
+        let text = format!(
+            "reach://pair?v=1&a=192.168.100.200,100.101.102.103&p=47820&f={}&t={}",
+            "A".repeat(43),
+            "b".repeat(32)
+        );
+        let qr = super::qr(&text);
+        let n = qr["size"].as_u64().unwrap() as usize;
+        let mut dark = vec![false; n * n];
+        for m in qr["path"].as_str().unwrap().split('M').skip(1) {
+            let mut at = m.split('h').next().unwrap().split(' ').map(|v| v.parse::<usize>().unwrap());
+            let (x, y) = (at.next().unwrap(), at.next().unwrap());
+            dark[y * n + x] = true;
+        }
+        let (px, edge) = (6, 4);
+        let side = (n + 2 * edge) * px;
+        let mut img = rqrr::PreparedImage::prepare_from_greyscale(side, side, |x, y| {
+            let (x, y) = (x / px, y / px);
+            let inside = (edge..n + edge).contains(&x) && (edge..n + edge).contains(&y);
+            if inside && dark[(y - edge) * n + x - edge] { 17 } else { 255 }
+        });
+        let (_, read) = img.detect_grids()[0].decode().unwrap();
+        assert_eq!(read, text);
+    }
+}

@@ -1,0 +1,291 @@
+package app.reach.phone
+
+import android.content.ClipboardManager
+import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.annotation.DrawableRes
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+
+private val Ink = Color(0xFF14171A)
+private val Card = Color(0xFF1D2125)
+private val Line = Color(0xFF2E3439)
+private val Paper = Color(0xFFECEEE9)
+private val Soft = Color(0xFF98A2A6)
+private val Go = Color(0xFF5FD6BF)
+private val OnGo = Color(0xFF06231E)
+
+@Composable
+fun ReachApp(r: Remote) {
+    val colors = darkColorScheme(
+        primary = Go, onPrimary = OnGo, background = Ink, onBackground = Paper, surface = Ink, onSurface = Paper,
+        onSurfaceVariant = Soft, surfaceContainer = Card, surfaceContainerHigh = Card, outline = Line,
+        secondaryContainer = Color(0xFF24463F), onSecondaryContainer = Go,
+    )
+    MaterialTheme(colors) {
+        // Left click must stay on the left, also on a phone set to Arabic.
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr, LocalContentColor provides Paper) {
+            Box(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
+                when {
+                    r.pc == null -> PairScreen(r)
+                    r.link == Link.On -> RemoteScreen(r)
+                    else -> HomeScreen(r)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Notice(r: Remote) {
+    r.notice?.let {
+        Text(it, Modifier.fillMaxWidth().padding(top = 20.dp), color = Color(0xFFFFC46B), fontSize = 15.sp)
+    }
+}
+
+@Composable
+private fun PairScreen(r: Remote) {
+    val context = LocalContext.current
+    val scan = rememberLauncherForActivityResult(ScanContract()) { it.contents?.let(r::pair) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), Arrangement.Center) {
+        Text("Pair with your PC", fontSize = 30.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            "On the PC, open Reach and choose Pair a phone. Then scan the code it shows.",
+            Modifier.padding(top = 10.dp, bottom = 28.dp), color = Soft, fontSize = 16.sp, lineHeight = 24.sp,
+        )
+        Button(
+            {
+                scan.launch(
+                    ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        .setPrompt("Point at the code on the PC").setBeepEnabled(false).setOrientationLocked(false),
+                )
+            },
+            Modifier.fillMaxWidth().height(54.dp), enabled = !r.pairing, shape = RoundedCornerShape(12.dp),
+        ) { Text(if (r.pairing) "Pairing…" else "Scan the code", fontSize = 17.sp) }
+        TextButton(
+            {
+                val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                r.pair(clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty())
+            },
+            Modifier.fillMaxWidth().padding(top = 6.dp), enabled = !r.pairing,
+        ) { Text("Paste a copied code") }
+        Notice(r)
+    }
+}
+
+@Composable
+private fun HomeScreen(r: Remote) {
+    val pc = r.pc ?: return
+    val busy = r.link != Link.Off
+    var forget by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), Arrangement.Center) {
+        Text(pc.name, fontSize = 30.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(
+            when (r.link) {
+                Link.Trying -> "Connecting…"
+                Link.Waking -> "Turning on. This can take a minute or two."
+                else -> "Not connected"
+            },
+            Modifier.padding(top = 6.dp, bottom = 28.dp), color = if (busy) Go else Soft, fontSize = 16.sp,
+        )
+        if (busy) {
+            LinearProgressIndicator(Modifier.fillMaxWidth(), trackColor = Card)
+            Wide("Stop", Modifier.padding(top = 24.dp)) { r.disconnect() }
+        } else {
+            Button(
+                { r.connect() }, Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(12.dp),
+            ) { Text("Connect", fontSize = 17.sp) }
+            Wide("Turn on the PC", Modifier.padding(top = 10.dp)) { r.wake() }
+            Notice(r)
+            Text("Pointer speed", Modifier.padding(top = 36.dp), color = Soft)
+            Slider(r.speed, r::changeSpeed, valueRange = 0.4f..2.5f, modifier = Modifier.semantics { contentDescription = "Pointer speed" })
+            TextButton({ forget = true }) { Text("Forget this PC", color = Soft) }
+        }
+    }
+    if (forget) Confirm("Forget ${pc.name}?", "To use it again you will need to scan a new code.", "Forget", { forget = false }) { r.forget() }
+}
+
+@Composable
+private fun Wide(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) = OutlinedButton(
+    onClick, modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(12.dp),
+    border = androidx.compose.foundation.BorderStroke(1.dp, Line),
+) { Text(text, color = Paper, fontSize = 17.sp) }
+
+@Composable
+private fun Confirm(title: String, text: String, yes: String, close: () -> Unit, act: () -> Unit) = AlertDialog(
+    onDismissRequest = close,
+    title = { Text(title) },
+    text = { Text(text) },
+    confirmButton = { TextButton({ close(); act() }) { Text(yes) } },
+    dismissButton = { TextButton(close) { Text("Cancel") } },
+)
+
+private class Power(val action: String, val label: String, val ask: String?)
+
+private val powers = listOf(
+    Power("lock", "Lock", null),
+    Power("sleep", "Sleep", "Programs stay open. You can wake it from this phone at home."),
+    Power("restart", "Restart", "Open programs will close. If one has unsaved work, Windows waits and asks on the PC."),
+    Power("shutdown", "Shut down", "Open programs will close. If one has unsaved work, Windows waits and asks on the PC."),
+)
+
+@Composable
+private fun RemoteScreen(r: Remote) {
+    var keyboard by remember { mutableStateOf(false) }
+    var hidden by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    var asking by remember { mutableStateOf<Power?>(null) }
+    var box by remember { mutableStateOf<KeyBox?>(null) }
+    BackHandler { if (keyboard) keyboard = false else r.disconnect() }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
+            Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+                Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(r.notice ?: "Connected", color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
+            }
+            Icon(R.drawable.ic_keyboard, "Keyboard", keyboard) { keyboard = !keyboard }
+            Box {
+                Icon(R.drawable.ic_power, "Power") { menu = true }
+                DropdownMenu(menu, { menu = false }) {
+                    powers.forEach { p ->
+                        DropdownMenuItem({ Text(p.label, fontSize = 16.sp) }, {
+                            menu = false
+                            r.notice = null
+                            if (p.ask == null) r.power(p.action) else asking = p
+                        })
+                    }
+                }
+            }
+        }
+
+        val shape = RoundedCornerShape(18.dp)
+        AndroidView(
+            factory = { c ->
+                TouchpadView(c, object : Touchpad.Out {
+                    override fun move(dx: Int, dy: Int) = r.move(dx, dy)
+                    override fun scroll(v: Int, h: Int) = r.scroll(v, h)
+                    override fun click(button: String) { box?.reset(); r.click(button) }
+                    override fun hold(down: Boolean) { if (down) box?.reset(); r.button("left", down) }
+                })
+            },
+            update = { it.pad.speed = r.speed },
+            modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 12.dp).clip(shape).background(Card).border(1.dp, Line, shape),
+        )
+
+        Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(8.dp)) {
+            MouseButton("Left click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
+            MouseButton("Right click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("right", it) }
+        }
+
+        Keys(r) { box?.reset() }
+
+        if (keyboard) {
+            Row(
+                Modifier.fillMaxWidth().padding(12.dp, 0.dp, 12.dp, 8.dp).clip(RoundedCornerShape(12.dp)).background(Card),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AndroidView(
+                    factory = { c -> KeyBox(c, r::type) { r.key(it) }.also { box = it } },
+                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                )
+                TextButton({ hidden = !hidden; box?.secret(hidden) }) { Text(if (hidden) "Show" else "Hide") }
+            }
+            DisposableEffect(box) {
+                val b = box
+                b?.requestFocus()
+                b?.post { b.context.getSystemService(InputMethodManager::class.java)?.showSoftInput(b, 0) }
+                onDispose {
+                    b?.let { it.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it.windowToken, 0) }
+                }
+            }
+        } else {
+            LaunchedEffect(Unit) { box = null; hidden = false }
+        }
+    }
+    asking?.let { p ->
+        Confirm("${p.label} ${r.pc?.name.orEmpty()}?", p.ask.orEmpty(), p.label, { asking = null }) { r.power(p.action) }
+    }
+}
+
+@Composable
+private fun Icon(@DrawableRes id: Int, label: String, on: Boolean = false, onClick: () -> Unit) = IconButton(
+    onClick, Modifier.size(48.dp).clip(CircleShape).background(if (on) Color(0xFF24463F) else Color.Transparent),
+) { androidx.compose.material3.Icon(painterResource(id), label, tint = if (on) Go else Paper) }
+
+/** A real button: down when touched, up when released, so it can hold while the other hand moves. */
+@Composable
+private fun MouseButton(label: String, modifier: Modifier, press: (Boolean) -> Unit) {
+    var down by remember { mutableStateOf(false) }
+    val now by rememberUpdatedState(press)
+    Box(
+        modifier.height(52.dp).clip(RoundedCornerShape(12.dp)).background(if (down) Color(0xFF24463F) else Card)
+            .border(1.dp, if (down) Go else Line, RoundedCornerShape(12.dp))
+            .semantics { role = Role.Button; onClick(label) { now(true); now(false); true } }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown()
+                    down = true
+                    now(true)
+                    try { waitForUpOrCancellation() } finally { down = false; now(false) }
+                }
+            },
+        Alignment.Center,
+    ) { Text(label, color = if (down) Go else Soft, fontSize = 14.sp) }
+}
+
+private val modKeys = listOf("ctrl" to "Ctrl", "alt" to "Alt", "shift" to "Shift", "win" to "Win")
+private val plainKeys = listOf(
+    "win" to "Start", "enter" to "Enter", "backspace" to "⌫", "esc" to "Esc", "tab" to "Tab",
+    "left" to "←", "down" to "↓", "up" to "↑", "right" to "→", "delete" to "Del",
+    "home" to "Home", "end" to "End", "pageup" to "PgUp", "pagedown" to "PgDn",
+) + (1..12).map { "f$it" to "F$it" }
+
+@Composable
+private fun Keys(r: Remote, before: () -> Unit) = Row(
+    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp, 0.dp, 12.dp, 10.dp),
+    Arrangement.spacedBy(6.dp),
+) {
+    modKeys.forEach { (k, label) -> Cap(label, k in r.mods) { r.toggle(k) } }
+    plainKeys.forEach { (k, label) -> Cap(label, false) { before(); r.key(k) } }
+}
+
+@Composable
+private fun Cap(label: String, on: Boolean, onClick: () -> Unit) = Surface(
+    onClick, Modifier.height(44.dp).widthIn(min = 48.dp), shape = RoundedCornerShape(10.dp),
+    color = if (on) Go else Card, contentColor = if (on) OnGo else Paper,
+) { Box(Modifier.padding(horizontal = 12.dp), Alignment.Center) { Text(label, fontSize = 15.sp) } }

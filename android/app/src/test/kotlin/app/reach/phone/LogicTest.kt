@@ -1,0 +1,99 @@
+package app.reach.phone
+
+import app.reach.phone.Touchpad.Finger
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LogicTest {
+    private val log = mutableListOf<String>()
+    private val pad = Touchpad(1f, object : Touchpad.Out {
+        override fun move(dx: Int, dy: Int) { log += "move" }
+        override fun scroll(v: Int, h: Int) { log += if (h != 0) "side${h.sign()}" else "scroll${v.sign()}" }
+        override fun click(button: String) { log += button }
+        override fun hold(down: Boolean) { log += if (down) "hold" else "release" }
+    })
+    private fun Int.sign() = if (this > 0) "+" else "-"
+    private fun f(id: Int, x: Int, y: Int) = Finger(id, x.toFloat(), y.toFloat())
+    private fun seen() = log.distinct()
+
+    @Test fun tapsClick() {
+        pad.update(listOf(f(0, 10, 10)), 0)
+        pad.update(listOf(f(0, 12, 11)), 40)
+        pad.update(emptyList(), 80)
+        pad.update(listOf(f(0, 10, 10)), 200)
+        pad.update(listOf(f(0, 10, 10), f(1, 90, 10)), 220)
+        pad.update(listOf(f(1, 90, 10)), 260)
+        pad.update(emptyList(), 280)
+        assertEquals(listOf("left", "right"), log)
+    }
+
+    @Test fun movingDoesNotClick() {
+        pad.update(listOf(f(0, 10, 10)), 0)
+        pad.update(listOf(f(0, 60, 10)), 50)
+        pad.update(emptyList(), 60)
+        assertEquals(listOf("move"), seen())
+    }
+
+    @Test fun twoFingersScrollAndTheLastFingerDoesNotMove() {
+        pad.update(listOf(f(0, 0, 0)), 0)
+        pad.update(listOf(f(0, 0, 0), f(1, 50, 0)), 10)
+        pad.update(listOf(f(0, 0, 40), f(1, 50, 40)), 30)
+        pad.update(listOf(f(1, 50, 40)), 40)
+        pad.update(listOf(f(1, 90, 90)), 60)
+        pad.update(emptyList(), 70)
+        assertEquals(listOf("scroll+"), seen())
+    }
+
+    @Test fun holdDrags() {
+        pad.update(listOf(f(0, 10, 10)), 0)
+        assertTrue(!pad.tick(100))
+        assertTrue(pad.tick(400))
+        pad.update(listOf(f(0, 60, 10)), 450)
+        pad.update(emptyList(), 500)
+        assertEquals(listOf("hold", "move", "release"), seen())
+    }
+
+    @Test fun losingTouchReleasesTheDrag() {
+        pad.update(listOf(f(0, 10, 10)), 0)
+        pad.tick(400)
+        pad.cancel()
+        assertEquals(listOf("hold", "release"), log)
+    }
+
+    @Test fun edits() {
+        fun e(a: String, b: String) = Edit(a, b).let { it.backspaces to it.text }
+        assertEquals(0 to "لام", e("س", "سلام"))
+        assertEquals(1 to "", e("سلام", "سلا"))
+        assertEquals(2 to "he", e("hi teh", "hi the"))
+        assertEquals(1 to "", e("a😀", "a"))
+        assertEquals(1 to "😁", e("😀", "😁"))
+        assertEquals(0 to "", e("same", "same"))
+    }
+
+    @Test fun magicPacket() {
+        val p = Wake.packet("01:23:45:67:89:AB")
+        assertEquals(102, p.size)
+        assertTrue(p.take(6).all { it == 0xFF.toByte() })
+        assertArrayEquals(byteArrayOf(1, 0x23, 0x45, 0x67, 0x89.toByte(), 0xAB.toByte()), p.copyOfRange(96, 102))
+    }
+
+    @Test fun pairCodes() {
+        val f = "a".repeat(43)
+        val c = PairCode.parse(" reach://pair?v=1&a=192.168.0.2,10.0.0.1&p=47820&f=$f&t=xyz\n")
+        assertNotNull(c)
+        assertEquals(listOf("192.168.0.2", "10.0.0.1"), c!!.addrs)
+        assertEquals("xyz", c.token)
+        assertNull(PairCode.parse("https://example.com"))
+        assertNull(PairCode.parse("reach://pair?v=2&a=1.1.1.1&p=1&f=$f&t=x"))
+        assertNull(PairCode.parse("reach://pair?v=1&a=1.1.1.1&p=99999&f=$f&t=x"))
+        assertNull(PairCode.parse("reach://pair?v=1&a=1.1.1.1&p=1&f=short&t=x"))
+    }
+
+    @Test fun frames() {
+        assertArrayEquals(byteArrayOf(0, 0, 0, 5, 2, -1, -7, 1, 44), Session.pair(MOVE_FRAME, -7, 300))
+    }
+}

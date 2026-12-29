@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ink">#14171A</color>
+    <color name="brand">#0B6E5F</color>
+    <style name="Reach" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ink</item>
+        <item name="android:colorAccent">#5FD6BF</item>
+    </style>
+</resources>
