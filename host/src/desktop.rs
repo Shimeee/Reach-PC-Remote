@@ -4,9 +4,11 @@
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 pub struct InputDesktop {
     handle: HDESK,
+    previous: Option<HDESK>,
     pub name: String,
 }
 
@@ -22,7 +24,8 @@ impl InputDesktop {
                 DESKTOP_ACCESS_FLAGS(0x1000_0000),
             )
             .context("OpenInputDesktop")?;
-            let desk = InputDesktop { handle, name: name_of(handle) };
+            let previous = GetThreadDesktop(GetCurrentThreadId()).ok();
+            let desk = InputDesktop { handle, previous, name: name_of(handle) };
             SetThreadDesktop(handle).context("SetThreadDesktop")?;
             Ok(desk)
         }
@@ -31,8 +34,11 @@ impl InputDesktop {
 
 impl Drop for InputDesktop {
     fn drop(&mut self) {
-        // Fails harmlessly while the thread is still attached to it.
+        // A desktop cannot be closed while the thread is attached to it.
         unsafe {
+            if let Some(previous) = self.previous {
+                let _ = SetThreadDesktop(previous);
+            }
             let _ = CloseDesktop(self.handle);
         }
     }

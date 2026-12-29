@@ -35,6 +35,6 @@ pub fn log(file: &str, line: &str) {
         .append(true)
         .open(exe_dir().join(file))
     {
-        let _ = writeln!(f, "{:02}:{:02}:{:02} {line}", t.wHour, t.wMinute, t.wSecond);
+        let _ = writeln!(f, "{:02}:{:02}:{:02}.{:03} {line}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
     }
 }

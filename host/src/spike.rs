@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use windows::core::PWSTR;
 use windows::Win32::Foundation::*;
+use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Services::*;
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -30,16 +32,14 @@ pub fn agent() -> Result<()> {
     log(LOG, "agent up");
     let mut last = String::new();
     loop {
-        let name = desktop::current_name().unwrap_or_else(|| "none".into());
-        if name != last {
-            last = name;
-            // Let the new desktop draw itself first.
-            std::thread::sleep(Duration::from_millis(900));
-            // A new thread each time: attaching needs one without windows.
-            let line = std::thread::spawn(check)
-                .join()
-                .unwrap_or_else(|_| "FAIL check crashed".into());
+        // A new thread each time: attaching needs one without windows.
+        let line = std::thread::spawn(check)
+            .join()
+            .unwrap_or_else(|_| "check crashed".into());
+        // Log each distinct outcome once per visit to a screen.
+        if line != last {
             log(LOG, &line);
+            last = line;
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -48,7 +48,13 @@ pub fn agent() -> Result<()> {
 fn check() -> String {
     let desk = match InputDesktop::attach() {
         Ok(d) => d,
-        Err(e) => return format!("FAIL attach: {e:#}"),
+        Err(e) => return format!("screen=? | attach FAIL ({e:#})"),
+    };
+    let screen = match (desk.name.as_str(), locked()) {
+        ("Winlogon", Some(true)) => "sign-in",
+        ("Winlogon", _) => "admin-prompt",
+        (_, Some(true)) => "lock-picture",
+        _ => "normal",
     };
     let picture = match look() {
         Ok(s) => format!("picture OK ({s})"),
@@ -58,14 +64,42 @@ fn check() -> String {
         Ok(()) => "mouse OK".to_string(),
         Err(e) => format!("mouse FAIL ({e:#})"),
     };
-    format!("desktop={} | {picture} | {mouse}", desk.name)
+    // The screen can change halfway through; such a result proves nothing.
+    if desktop::current_name().as_deref() != Some(desk.name.as_str()) {
+        return format!("screen={screen} | changed during the check, ignored");
+    }
+    format!("screen={screen} desktop={} | {picture} | {mouse}", desk.name)
+}
+
+/// Whether the session on the physical screen is locked.
+fn locked() -> Option<bool> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut len = 0u32;
+        WTSQuerySessionInformationW(
+            None,
+            WTSGetActiveConsoleSessionId(),
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut len,
+        )
+        .ok()?;
+        let info = &*(buf.0 as *const WTSINFOEXW);
+        let flags = info.Data.WTSInfoExLevel1.SessionFlags;
+        WTSFreeMemory(buf.0 as *mut _);
+        match flags as u32 {
+            WTS_SESSIONSTATE_LOCK => Some(true),
+            WTS_SESSIONSTATE_UNLOCK => Some(false),
+            _ => None,
+        }
+    }
 }
 
 fn look() -> Result<String> {
     let start = Instant::now();
     let mut cap = Capturer::new()?;
     let (w, h) = (cap.width as usize, cap.height as usize);
-    while start.elapsed() < Duration::from_secs(4) {
+    while start.elapsed() < Duration::from_millis(1500) {
         let lit = cap.read(200, |px, pitch| {
             let mut lit = 0usize;
             let mut total = 0usize;
@@ -81,15 +115,15 @@ fn look() -> Result<String> {
         match lit {
             Some(p) if p > 0 => {
                 return Ok(format!(
-                    "{w}x{h}, {p}% not black, {} ms, {}",
-                    start.elapsed().as_millis(),
+                    "{w}x{h}, {}, {}",
+                    if p >= 5 { "clear" } else { "mostly black" },
                     cap.adapter
                 ))
             }
             _ => {}
         }
     }
-    bail!("only black or no frames for 4 seconds")
+    bail!("only black or no frames for 1.5 seconds")
 }
 
 fn nudge() -> Result<()> {
@@ -203,14 +237,27 @@ pub fn guide() -> Result<()> {
     println!("1) Accept the admin prompt that opens now.");
     elevate("spike-install").context("the temporary service was not installed")?;
     std::thread::sleep(Duration::from_secs(3));
-    println!("2) Press Win+L, wait 5 seconds, then sign in again.");
-    println!("   Then come back here and press Enter.");
+    println!("2) Press Win+L, then press Space so the password or PIN box shows.");
+    println!("   Count to 5 there, sign in, come back here and press Enter.");
     std::io::stdin().read_line(&mut String::new())?;
-    println!("3) Another admin prompt opens now. Wait 5 seconds BEFORE you accept it.");
+    println!("3) Another admin prompt opens now. Count to 5 BEFORE you accept it.");
     elevate(&format!("spike-remove \"{}\"", out.display()))
         .context("the temporary service may still be installed")?;
     println!("\nDone, the temporary service is gone. Result:\n");
-    println!("{}", std::fs::read_to_string(&out)?);
+    let text = std::fs::read_to_string(&out)?;
+    println!("{text}");
+    for (screen, label) in [("sign-in", "Sign-in screen"), ("admin-prompt", "Admin prompt")] {
+        let tag = format!("screen={screen} desktop");
+        let seen: Vec<&str> = text.lines().filter(|l| l.contains(&tag)).collect();
+        let verdict = if seen.is_empty() {
+            "NOT SEEN, it was open too briefly"
+        } else if seen.iter().any(|l| l.contains("picture OK") && l.contains("mouse OK")) {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        println!("{label}: {verdict}");
+    }
     println!("Press Enter to close.");
     std::io::stdin().read_line(&mut String::new())?;
     Ok(())
