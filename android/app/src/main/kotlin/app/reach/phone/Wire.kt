@@ -127,7 +127,8 @@ object Dial {
 /** One live session. Writes happen on their own thread, so touch never waits for the network. */
 class Session(private val pc: Pc, private val events: Events) {
     interface Events {
-        fun up(pc: Pc)
+        /** [info] is everything the PC says about itself. */
+        fun up(pc: Pc, info: JSONObject)
         fun message(m: JSONObject)
         fun down(why: Throwable?)
     }
@@ -160,6 +161,7 @@ class Session(private val pc: Pc, private val events: Events) {
                     addrs = (listOf(via) + pc.addrs + now.strings("addrs")).distinct().take(8),
                     macs = now.strings("macs").ifEmpty { pc.macs },
                 ),
+                now,
             )
             while (true) events.message(input.readJson())
         } catch (e: Exception) {

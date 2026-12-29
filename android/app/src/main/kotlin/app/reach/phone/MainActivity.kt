@@ -24,6 +24,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(saved)
         val dark = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(dark, dark)
+        // The volume keys belong to the PC's sound, also while it is silent.
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         setContent {
             val r = holder.remote
             LaunchedEffect(r.link) {

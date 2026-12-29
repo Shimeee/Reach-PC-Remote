@@ -157,4 +157,38 @@ class LogicTest {
     @Test fun placesUseTheFullRange() {
         assertArrayEquals(byteArrayOf(0, 0, 0, 5, 4, -1, -1, 0, 0), Session.place(65535, -4))
     }
+
+    private fun piece(i: Int) = byteArrayOf(i.toByte())
+
+    @Test fun soundWaitsForAReserveAndAfterAGapAgain() {
+        val j = Jitter(start = 3, most = 6)
+        j.add(piece(1)); j.add(piece(2))
+        assertNull(j.next())
+        j.add(piece(3))
+        assertEquals(listOf(1, 2, 3), List(3) { j.next()!![0].toInt() })
+        assertNull(j.next())
+        j.add(piece(4))
+        assertNull(j.next())
+        j.add(piece(5)); j.add(piece(6))
+        assertEquals(4, j.next()!![0].toInt())
+    }
+
+    @Test fun lateSoundIsSkippedInsteadOfPilingUp() {
+        val j = Jitter(start = 3, most = 6)
+        (1..7).forEach { j.add(piece(it)) }
+        assertEquals(5, j.next()!![0].toInt())
+        // A lasting surplus shrinks by one piece every 200.
+        val k = Jitter(start = 3, most = 60)
+        repeat(10) { k.add(piece(0)) }
+        repeat(2000) { k.next(); k.add(piece(0)) }
+        var left = 0
+        while (k.next() != null) left++
+        assertTrue("left $left", left in 3..4)
+    }
+
+    @Test fun timerMinutesRoundUp() {
+        assertEquals(60, Planned("sleep", 3_600_000).minutes(1_000))
+        assertEquals(1, Planned("sleep", 60_000).minutes(59_000))
+        assertEquals(0, Planned("sleep", 1_000).minutes(9_000))
+    }
 }

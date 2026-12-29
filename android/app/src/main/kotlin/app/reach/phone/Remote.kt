@@ -16,6 +16,11 @@ import org.json.JSONObject
 
 enum class Link { Off, Trying, Waking, On }
 
+/** The PC shuts down or sleeps at [at], on this phone's clock since it started. */
+data class Planned(val action: String, val at: Long) {
+    fun minutes(now: Long) = ((at - now + 59_999) / 60_000).coerceAtLeast(0)
+}
+
 /** Everything the screens show and do. State changes only on the main thread. */
 class Remote(private val app: Application) {
     private val main = Handler(Looper.getMainLooper())
@@ -43,6 +48,18 @@ class Remote(private val app: Application) {
     var aspect by mutableFloatStateOf(16f / 9)
         private set
     private var screen: ScreenLink? = null
+    var listen by mutableStateOf(vault.listen)
+        private set
+    private var sound: SoundLink? = null
+    private var hasSound = false
+    /** The PC's own volume from 0 to 1, null until it said so. */
+    var volume by mutableStateOf<Float?>(null)
+        private set
+    var muted by mutableStateOf(false)
+        private set
+    private var volumeAt = 0L
+    var planned by mutableStateOf<Planned?>(null)
+        private set
     /** A restart or shutdown Windows only allows by force, waiting for a yes. */
     var force by mutableStateOf<String?>(null)
     private var asked = ""
@@ -140,6 +157,7 @@ class Remote(private val app: Application) {
         force = null
         mods.clear()
         main.removeCallbacksAndMessages(null)
+        closeSound()
         session?.close()
         session = null
     }
@@ -150,7 +168,17 @@ class Remote(private val app: Application) {
         // Late news from a session that was already replaced is ignored.
         fun ui(f: () -> Unit) = main.post { if (session === mine) f() }
         mine = Session(target, object : Session.Events {
-            override fun up(pc: Pc) { ui { this@Remote.pc = pc; vault.save(pc); link = Link.On; notice = null } }
+            override fun up(pc: Pc, info: JSONObject) {
+                ui {
+                    this@Remote.pc = pc
+                    vault.save(pc)
+                    link = Link.On
+                    notice = null
+                    hasSound = info.optBoolean("audio")
+                    plan(info.optJSONObject("timer"))
+                    if (listen) openSound()
+                }
+            }
             override fun message(m: JSONObject) { ui { received(m) } }
             override fun down(why: Throwable?) { ui { lost(why) } }
         })
@@ -169,6 +197,7 @@ class Remote(private val app: Application) {
         if (link == Link.On) {
             // A short network drop: come back by itself.
             link = Link.Trying
+            closeSound()
             mods.clear()
             giveUpAt = now() + 20_000
         }
@@ -187,8 +216,17 @@ class Remote(private val app: Application) {
             force = asked
             return
         }
+        when (m.optString("t")) {
+            "timer" -> plan(m)
+            // While a finger is on the slider, the finger is right.
+            "volume" -> if (now() - volumeAt > 700) {
+                volume = m.optDouble("v").toFloat()
+                muted = m.optBoolean("mute")
+            }
+        }
         if (m.optString("t") == "error") notice = when (m.optString("why")) {
             "power" -> "Windows refused that."
+            "volume" -> "The PC has no speakers or headphones to control."
             else -> "The PC runs an older version of Reach. Update it there."
         }
     }
@@ -229,6 +267,66 @@ class Remote(private val app: Application) {
         screen = null
     }
 
+    // ---- the PC's sound ----
+
+    fun toggleListen() {
+        listen = !listen
+        vault.listen = listen
+        if (listen) openSound() else closeSound()
+    }
+
+    private fun openSound() {
+        val target = pc?.takeIf { link == Link.On } ?: return
+        closeSound()
+        if (!hasSound) {
+            notice = "Update Reach on the PC to hear its sound here."
+            return
+        }
+        lateinit var mine: SoundLink
+        mine = SoundLink(app, target) { why ->
+            main.post {
+                if (sound === mine && why != null) main.postDelayed({ if (sound === mine && link == Link.On) openSound() }, 1200)
+            }
+        }
+        sound = mine
+        mine.start()
+    }
+
+    private fun closeSound() {
+        sound?.close()
+        sound = null
+    }
+
+    fun askVolume() = send(JSONObject().put("t", "volume"))
+
+    fun changeVolume(v: Float) {
+        val before = volume
+        volume = v
+        muted = false
+        volumeAt = now()
+        // A slider reports every pixel; the PC only needs whole percents.
+        if (before == null || (before * 100).toInt() != (v * 100).toInt())
+            send(JSONObject().put("t", "volume").put("v", v.toDouble()).put("mute", false))
+    }
+
+    fun toggleMute() {
+        muted = !muted
+        volumeAt = now()
+        send(JSONObject().put("t", "volume").put("mute", muted))
+    }
+
+    // ---- timer ----
+
+    private fun plan(m: JSONObject?) {
+        val a = m?.optString("a").orEmpty()
+        planned = if (a.isEmpty()) null else Planned(a, now() + m!!.optLong("left") * 1000)
+    }
+
+    fun startTimer(action: String, minutes: Int, forced: Boolean) =
+        send(JSONObject().put("t", "timer").put("a", action).put("secs", minutes * 60).put("force", forced))
+
+    fun cancelTimer() = send(JSONObject().put("t", "timer"))
+
     // ---- actions ----
 
     private fun send(o: JSONObject) { session?.takeIf { link == Link.On }?.send(frame(o)) }
@@ -243,6 +341,10 @@ class Remote(private val app: Application) {
         send(JSONObject().put("t", "key").put("k", name).put("mods", JSONArray(mods.toList())))
         mods.clear()
     }
+
+    /** A ready-made shortcut; Ctrl and the others stay as they are. */
+    fun shortcut(key: String, vararg mods: String) =
+        send(JSONObject().put("t", "key").put("k", key).put("mods", JSONArray(mods.toList())))
 
     /** Returns true when the letter was used as a shortcut, such as Ctrl+C. */
     fun type(edit: Edit): Boolean {

@@ -3,6 +3,7 @@ package app.reach.phone
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.res.Configuration
+import android.os.SystemClock
 import android.view.Surface
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
@@ -10,10 +11,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +52,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 private val Ink = Color(0xFF14171A)
 private val Card = Color(0xFF1D2125)
@@ -189,13 +194,16 @@ private fun RemoteScreen(r: Remote) {
     var menu by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf<Power?>(null) }
     var box by remember { mutableStateOf<KeyBox?>(null) }
-    BackHandler { if (keyboard) keyboard = false else r.disconnect() }
+    var media by remember { mutableStateOf(false) }
+    var timing by remember { mutableStateOf(false) }
+    BackHandler { if (media) media = false else if (keyboard) keyboard = false else r.disconnect() }
     val wide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val full = wide && r.watch
     FullScreen(full)
 
     val screenIcon = @Composable { Icon(R.drawable.ic_screen, "PC screen", r.watch) { r.toggleWatch() } }
     val keyboardIcon = @Composable { Icon(R.drawable.ic_keyboard, "Keyboard", keyboard) { keyboard = !keyboard } }
+    val soundIcon = @Composable { Icon(R.drawable.ic_sound, "Sound and shortcuts", r.listen) { media = !media } }
     val powerIcon = @Composable {
         Box {
             Icon(R.drawable.ic_power, "Power") { menu = true }
@@ -207,68 +215,89 @@ private fun RemoteScreen(r: Remote) {
                         if (p.ask == null) r.power(p.action) else asking = p
                     })
                 }
+                DropdownMenuItem({ Text(if (r.planned == null) "Timer…" else "Cancel the timer", fontSize = 16.sp) }, {
+                    menu = false
+                    r.notice = null
+                    if (r.planned == null) timing = true else r.cancelTimer()
+                })
             }
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        if (full) {
-            // Held sideways the picture gets everything except one strip of buttons.
-            Row(Modifier.fillMaxWidth().weight(1f)) {
-                Box(Modifier.weight(1f).fillMaxHeight(), Alignment.Center) {
-                    PcScreen(r, Modifier.aspectRatio(r.aspect)) { box?.reset() }
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            if (full) {
+                // Held sideways the picture gets everything except one strip of buttons.
+                Row(Modifier.fillMaxWidth().weight(1f)) {
+                    Box(Modifier.weight(1f).fillMaxHeight(), Alignment.Center) {
+                        PcScreen(r, Modifier.aspectRatio(r.aspect)) { box?.reset() }
+                        r.notice?.let {
+                            LaunchedEffect(it) { delay(6000); r.notice = null }
+                            Text(
+                                it, Modifier.align(Alignment.TopCenter).padding(12.dp).clip(RoundedCornerShape(10.dp)).background(Card).padding(14.dp, 10.dp),
+                                color = Color(0xFFFFC46B), fontSize = 14.sp,
+                            )
+                        }
+                    }
+                    Column(Modifier.fillMaxHeight().padding(horizontal = 2.dp), Arrangement.SpaceEvenly) {
+                        // Above an open keyboard there is only room for two.
+                        if (!keyboard) Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
+                        keyboardIcon()
+                        soundIcon()
+                        if (!keyboard) {
+                            screenIcon()
+                            powerIcon()
+                        }
+                    }
                 }
-                Column(Modifier.fillMaxHeight().padding(horizontal = 2.dp), Arrangement.SpaceEvenly) {
+            } else {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
-                    keyboardIcon()
+                    Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+                        Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(r.notice ?: r.planned?.let { plannedText(it) } ?: "Connected", color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
+                    }
+                    soundIcon()
                     screenIcon()
+                    keyboardIcon()
                     powerIcon()
                 }
-            }
-        } else {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
-                Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
-                    Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(r.notice ?: "Connected", color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
-                }
-                screenIcon()
-                keyboardIcon()
-                powerIcon()
-            }
-            if (r.watch) PcScreen(r, Modifier.fillMaxWidth().padding(bottom = 10.dp).aspectRatio(r.aspect)) { box?.reset() }
-            Pad(r, Modifier.fillMaxWidth().weight(1f)) { box?.reset() }
-            Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(8.dp)) {
-                MouseButton("Left click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
-                MouseButton("Right click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("right", it) }
-            }
-        }
-
-        if (!full || keyboard) Keys(r) { box?.reset() }
-
-        if (keyboard) {
-            Row(
-                Modifier.fillMaxWidth().padding(12.dp, 0.dp, 12.dp, 8.dp).clip(RoundedCornerShape(12.dp)).background(Card),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AndroidView(
-                    factory = { c -> KeyBox(c, r::type) { r.key(it) }.also { box = it } },
-                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-                )
-                TextButton({ hidden = !hidden; box?.secret(hidden) }) { Text(if (hidden) "Show" else "Hide") }
-            }
-            DisposableEffect(box) {
-                val b = box
-                b?.requestFocus()
-                b?.post { b.context.getSystemService(InputMethodManager::class.java)?.showSoftInput(b, 0) }
-                onDispose {
-                    b?.let { it.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it.windowToken, 0) }
+                if (r.watch) PcScreen(r, Modifier.fillMaxWidth().padding(bottom = 10.dp).aspectRatio(r.aspect)) { box?.reset() }
+                Pad(r, Modifier.fillMaxWidth().weight(1f)) { box?.reset() }
+                Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(8.dp)) {
+                    MouseButton("Left click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
+                    MouseButton("Right click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("right", it) }
                 }
             }
-        } else {
-            LaunchedEffect(Unit) { box = null; hidden = false }
+
+            if (!full || keyboard) Keys(r) { box?.reset() }
+
+            if (keyboard) {
+                Row(
+                    Modifier.fillMaxWidth().padding(12.dp, 0.dp, 12.dp, 8.dp).clip(RoundedCornerShape(12.dp)).background(Card),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AndroidView(
+                        factory = { c -> KeyBox(c, r::type) { r.key(it) }.also { box = it } },
+                        modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                    )
+                    TextButton({ hidden = !hidden; box?.secret(hidden) }) { Text(if (hidden) "Show" else "Hide") }
+                }
+                DisposableEffect(box) {
+                    val b = box
+                    b?.requestFocus()
+                    b?.post { b.context.getSystemService(InputMethodManager::class.java)?.showSoftInput(b, 0) }
+                    onDispose {
+                        b?.let { it.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it.windowToken, 0) }
+                    }
+                }
+            } else {
+                LaunchedEffect(Unit) { box = null; hidden = false }
+            }
         }
+        if (media) MediaPanel(r) { media = false }
     }
+    if (timing) TimerDialog({ timing = false }, r::startTimer)
     r.force?.let { a ->
         val label = if (a == "restart") "Restart" else "Shut down"
         Confirm(
@@ -280,6 +309,121 @@ private fun RemoteScreen(r: Remote) {
         Confirm("${p.label} ${r.pc?.name.orEmpty()}?", p.ask.orEmpty(), p.label, { asking = null }) { r.power(p.action) }
     }
 }
+
+@Composable
+private fun plannedText(p: Planned): String {
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(p) {
+        while (true) {
+            now = SystemClock.elapsedRealtime()
+            delay(2000)
+        }
+    }
+    val m = p.minutes(now)
+    val what = if (p.action == "sleep") "Sleeps" else "Shuts down"
+    return if (m <= 1) "$what in less than a minute" else "$what in " + (if (m >= 60) "${m / 60} h " else "") + "${m % 60} min"
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TimerDialog(close: () -> Unit, start: (String, Int, Boolean) -> Unit) {
+    var action by remember { mutableStateOf("shutdown") }
+    var minutes by remember { mutableIntStateOf(60) }
+    var force by remember { mutableStateOf(false) }
+    val sleep = action == "sleep"
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Timer") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Choice("Shut down", !sleep) { action = "shutdown" }
+                    Choice("Sleep", sleep) { action = "sleep" }
+                }
+                FlowRow(Modifier.padding(top = 16.dp), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(6.dp)) {
+                    listOf(15, 30, 45, 60, 90, 120, 180).forEach { m ->
+                        Choice(if (m < 60 || m % 60 != 0) "$m min" else "${m / 60} h", m == minutes) { minutes = m }
+                    }
+                }
+                if (!sleep) Row(Modifier.padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Even if the PC is locked or has unsaved work", Modifier.weight(1f).padding(end = 12.dp), color = Paper)
+                    Toggle(force, "Shut down anyway") { force = it }
+                }
+                Text(
+                    when {
+                        sleep -> "Programs stay open."
+                        force -> "Unsaved work in open programs is lost."
+                        else -> "If the PC is locked or a program has unsaved work, it stays on."
+                    } + " The timer runs on the PC, so this phone can disconnect.",
+                    Modifier.padding(top = 12.dp), color = Soft, fontSize = 14.sp, lineHeight = 20.sp,
+                )
+            }
+        },
+        confirmButton = { TextButton({ close(); start(action, minutes, force && !sleep) }) { Text("Start") } },
+        dismissButton = { TextButton(close) { Text("Cancel") } },
+    )
+}
+
+private class Shortcut(val label: String, val key: String, vararg val mods: String)
+
+private val shortcuts = listOf(
+    Shortcut("Show desktop", "d", "win"), Shortcut("Switch window", "tab", "alt"),
+    Shortcut("All windows", "tab", "win"), Shortcut("Files", "e", "win"),
+    Shortcut("Save screenshot", "printscreen", "win"), Shortcut("Task Manager", "esc", "ctrl", "shift"),
+    Shortcut("Close window", "f4", "alt"),
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MediaPanel(r: Remote, close: () -> Unit) {
+    LaunchedEffect(Unit) { r.askVolume() }
+    val none = remember { MutableInteractionSource() }
+    Box(Modifier.fillMaxSize().clickable(none, null, onClickLabel = "Close", onClick = close), Alignment.BottomCenter) {
+        Column(
+            Modifier.padding(12.dp).widthIn(max = 520.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF24292E)).clickable(remember { MutableInteractionSource() }, null) {}
+                .verticalScroll(rememberScrollState()).padding(16.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly) {
+                Icon(R.drawable.ic_prev, "Previous") { r.shortcut("prev") }
+                Icon(R.drawable.ic_rewind, "Back") { r.shortcut("left") }
+                Icon(R.drawable.ic_play, "Play or pause") { r.shortcut("play") }
+                Icon(R.drawable.ic_forward, "Forward") { r.shortcut("right") }
+                Icon(R.drawable.ic_next, "Next") { r.shortcut("next") }
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(if (r.muted) R.drawable.ic_mute else R.drawable.ic_sound, if (r.muted) "Unmute the PC" else "Mute the PC", r.muted) { r.toggleMute() }
+                Slider(
+                    r.volume ?: 0f, r::changeVolume, Modifier.weight(1f).padding(horizontal = 8.dp).semantics { contentDescription = "PC volume" },
+                    enabled = r.volume != null,
+                )
+                Text(r.volume?.let { "${(it * 100).roundToInt()}%" } ?: "–", Modifier.width(44.dp), color = Soft, fontSize = 14.sp)
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Play the PC's sound on this phone")
+                    Text("The PC keeps playing too. Mute it here if you only want the phone.", color = Soft, fontSize = 13.sp, lineHeight = 18.sp)
+                }
+                Toggle(r.listen, "Sound on this phone") { r.toggleListen() }
+            }
+            FlowRow(Modifier.fillMaxWidth().padding(top = 16.dp), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(6.dp)) {
+                shortcuts.forEach { s -> Choice(s.label, false) { r.shortcut(s.key, *s.mods) } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Toggle(on: Boolean, label: String, change: (Boolean) -> Unit) = Switch(
+    on, change, Modifier.semantics { contentDescription = label },
+    colors = SwitchDefaults.colors(uncheckedThumbColor = Paper, uncheckedTrackColor = Color(0xFF3A4147), uncheckedBorderColor = Soft),
+)
+
+@Composable
+private fun Choice(label: String, on: Boolean, onClick: () -> Unit) = Surface(
+    onClick, Modifier.height(44.dp).semantics { selected = on }, shape = RoundedCornerShape(10.dp),
+    color = if (on) Color(0xFF24463F) else Color(0xFF30363B), contentColor = if (on) Go else Paper,
+) { Box(Modifier.padding(horizontal = 14.dp), Alignment.Center) { Text(label, fontSize = 14.sp, maxLines = 1) } }
 
 /** Hides the clock and navigation bars while [on]. */
 @Composable

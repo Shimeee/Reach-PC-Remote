@@ -65,6 +65,11 @@ class Vault(context: Context) {
         get() = Quality.entries.firstOrNull { it.name == prefs.getString("quality", null) } ?: Quality.Sharp
         set(v) = prefs.edit().putString("quality", v.name).apply()
 
+    /** Whether the PC's sound plays on this phone while connected. */
+    var listen: Boolean
+        get() = prefs.getBoolean("listen", false)
+        set(v) = prefs.edit().putBoolean("listen", v).apply()
+
     /** Whether the PC's screen is shown while connected. */
     var watch: Boolean
         get() = prefs.getBoolean("watch", true)
