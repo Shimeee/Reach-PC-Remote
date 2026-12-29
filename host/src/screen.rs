@@ -141,6 +141,9 @@ impl Source {
             Source::Real(c) => c.poll(ms),
             Source::Test { picture, pixels, tick } => {
                 std::thread::sleep(Duration::from_millis(ms.min(15) as u64));
+                if *tick > 60 && dev_screen("still") {
+                    return Ok(Change::default());
+                }
                 let old = *tick;
                 *tick += 1;
                 test_picture(pixels, picture.width as usize, old, *tick);
@@ -156,6 +159,11 @@ impl Source {
             }
         }
     }
+}
+
+/// Tests can ask for a screen that stops changing, or for the real one.
+fn dev_screen(kind: &str) -> bool {
+    std::env::var("REACH_DEV_SCREEN").is_ok_and(|v| v == kind)
 }
 
 /// Red, green, blue, white and black bars, a grey ramp, fine lines, a moving box.
@@ -202,8 +210,9 @@ impl Job {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         // Leaked on purpose: this thread ends attached to it.
-        let desk = if self.dev { None } else { Some(InputDesktop::attach()?) };
-        let mut source = if self.dev {
+        let made_up = self.dev && !dev_screen("real");
+        let desk = if made_up { None } else { Some(InputDesktop::attach()?) };
+        let mut source = if made_up {
             let picture = Picture::blank()?;
             let pixels = vec![0; (picture.width * picture.height * 4) as usize];
             Source::Test { picture, pixels, tick: 0 }

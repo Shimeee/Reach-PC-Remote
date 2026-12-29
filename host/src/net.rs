@@ -290,7 +290,14 @@ async fn show_screen(stream: Stream, id: &str, o: screen::Options, s: &Shared) -
     let (mut from, mut to) = tokio::io::split(stream);
     let (link, mut out) = screen::start(o, s.mode.dev);
     let send = async {
-        while let Some(frame) = out.recv().await {
+        loop {
+            // A still screen sends nothing for minutes, and the phone takes a silent
+            // line for a dead one.
+            let frame = match timeout(Duration::from_secs(3), out.recv()).await {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(_) => json_frame(&json!({"t": "pong"})),
+            };
             // Flushed one by one: a frame waiting in a buffer is a late frame.
             timeout(Duration::from_secs(10), async {
                 to.write_all(&frame).await?;

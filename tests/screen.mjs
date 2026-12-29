@@ -24,7 +24,40 @@ async function screen(info, me, o) {
   return r;
 }
 
-main(async () => {
+const kind = process.env.REACH_DEV_SCREEN;
+
+// Like the app, this phone only gets to ping after something arrived, and gives up
+// after 15 seconds of silence.
+if (kind === 'still') main(async () => {
+  const { info, me } = await pair('Viewer');
+  const c = await open(info);
+  c.send(js({ t: 'hello', id: me.id, key: me.key, role: 'screen', screen: { height: 1080, fps: 60, kbps: 12000 } }));
+  const t0 = performance.now();
+  let last = t0, pingAt = t0, gap = 0, frames = 0, ended = false;
+  while (performance.now() - t0 < 40000) {
+    const m = await Promise.race([c.next(), sleep(15000).then(() => 'silence')]);
+    if (!m || m === 'silence') { ended = m || 'closed'; break; }
+    const now = performance.now();
+    gap = Math.max(gap, now - last); last = now;
+    if (m.kind === 10) { frames++; c.send(frame(13, m.body.subarray(1, 5))); }
+    if (now >= pingAt) { pingAt = now + 4000; c.send(js({ t: 'ping' })); }
+  }
+  console.log(`      ${frames} frames, longest silence ${(gap / 1000).toFixed(1)} s`);
+  check('a still screen stays connected for 40 s' + (ended ? ` (${ended})` : ''), !ended);
+  c.end();
+});
+// The real screen: only sizes and rates are printed, nothing is kept.
+else if (kind === 'real') main(async () => {
+  const { info, me } = await pair('Viewer');
+  const a = await screen(info, me, { height: 1080, fps: 60, kbps: 16000 });
+  await sleep(8000);
+  const n = a.frames.length, secs = 8;
+  console.log('     ', JSON.stringify(a.json), `${(n / secs).toFixed(1)} frames/s, ${(a.frames.reduce((s, f) => s + f.data.length, 0) * 8 / secs / 1e6).toFixed(1)} Mbit/s, pointer ${a.pointers}, shapes ${a.shapes}`);
+  check('the real screen arrives, key frame first', n > 0 && a.frames[0].key);
+  check('no restarts', a.json.filter(j => j.t === 'screen').length === 1);
+  a.c.end();
+});
+else main(async () => {
   const { info, me } = await pair('Viewer');
   const a = await screen(info, me, { height: 1080, fps: 60, kbps: 12000 });
   const t0 = performance.now();
