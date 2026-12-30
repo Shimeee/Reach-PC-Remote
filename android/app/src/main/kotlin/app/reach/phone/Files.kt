@@ -19,7 +19,8 @@ class Refused(val why: String) : IOException("refused: $why")
 
 /** One connection to the part of the PC program that has the signed-in person's rights. */
 class FilesLine(pc: Pc) : Closeable {
-    private val s: SSLSocket = Dial.open(pc).socket
+    private val way = Dial.open(pc)
+    private val s: SSLSocket = way.socket
     val input = DataInputStream(s.inputStream.buffered(128 * 1024))
 
     init {
@@ -30,7 +31,7 @@ class FilesLine(pc: Pc) : Closeable {
             if (!hi.getJSONObject("pc").optBoolean("files")) throw Refused("old")
             s.soTimeout = 30_000
             // What waits here is already counted as sent, so it must stay small.
-            s.sendBufferSize = 512 * 1024
+            if (way.via != null) s.sendBufferSize = 512 * 1024
         } catch (e: Exception) {
             close()
             throw e

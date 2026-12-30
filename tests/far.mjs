@@ -1,6 +1,8 @@
 // Connects from "outside": through the tunnel, by public key, over the internet.
 // Run: node tests/far.mjs [relay]   (after cargo build --release -p reach-host -p far-phone)
 // With "relay" the two sides never go direct, like behind the strictest routers.
+// REACH_DEV_SCREEN=busy shows a picture that is hard to compress.
+// A second word is a relay to try in place of the PC's own.
 import { spawn } from 'node:child_process';
 import { once as event } from 'node:events';
 import { join } from 'node:path';
@@ -30,6 +32,8 @@ main(async () => {
     const { far } = (await ready()).pc;
     check('turned on, the PC has an address', /^[0-9a-f]{64}$/.test(far.id) && far.relay.startsWith('https://'));
 
+    // The relay a phone remembers may not be the PC's any more.
+    if (process.argv[3]) far.relay = process.argv[3];
     const t = await tunnel(far), out = { ...info, p: t.port };
     const hello = { t: 'hello', id: me.id, key: me.key };
     const refused = await limit(once(out, hello).catch(() => null), 15000);
@@ -72,8 +76,9 @@ main(async () => {
     const v = await open(out);
     v.send(js({ ...hello, role: 'screen', screen: { height: 1080, fps: 30, kbps: 6000 } }));
     await v.next();
-    let frames = 0, size = null, video = 0;
-    const watch = (async () => { for (let f; (f = await v.next());) { if (f.t === 'screen') size = f.h; if (f.kind === 10) { frames++; video += f.body.length; v.send(frame(13, f.body.subarray(1, 5))); } } })();
+    let frames = 0, size = null, video = 0, first = 0;
+    const asked = performance.now();
+    const watch = (async () => { for (let f; (f = await v.next());) { if (f.t === 'screen') size = f.h; if (f.kind === 10) { first ||= performance.now() - asked; frames++; video += f.body.length; v.send(frame(13, f.body.subarray(1, 5))); } } })();
     await limit(watch, 5000);
     mkdirSync(join(dir, 'files'), { recursive: true });
     writeFileSync(join(dir, 'files', 'big.bin'), Buffer.alloc(3e6, 7));
@@ -92,8 +97,8 @@ main(async () => {
     while (performance.now() - t0 < 5000) { const at = performance.now(); c.send(js({ t: 'ping' })); await c.next(); busy.push(performance.now() - at); await sleep(150); }
     busy.sort((x, y) => x - y);
     const secs = (performance.now() - t0) / 1000;
-    console.log(`      picture ${size}p, ${((frames - a) / secs).toFixed(0)} fps, ${((video - b) * 8 / 1000 / secs).toFixed(0)} kbit/s; file: ${(got / 1000).toFixed(0)} kB; busy ping ${busy[busy.length >> 1].toFixed(0)} ms, worst ${busy.at(-1).toFixed(0)}`);
-    check('the picture fits the way', size === (relayed ? 720 : 1080) && frames - a > (relayed ? 15 : 60));
+    console.log(`      first picture after ${(first / 1000).toFixed(1)} s; ${size}p, ${((frames - a) / secs).toFixed(0)} fps, ${((video - b) * 8 / 1000 / secs).toFixed(0)} kbit/s; file: ${(got / 1000).toFixed(0)} kB; busy ping ${busy[busy.length >> 1].toFixed(0)} ms, worst ${busy.at(-1).toFixed(0)}`);
+    check('the picture fits the way', size === (relayed ? 720 : 1080) && frames - a > (!relayed ? 60 : process.env.REACH_DEV_SCREEN ? 3 : 15));
     check('the file moves along', got > 20000);
     check('clicks stay quick beside all of it', busy[busy.length >> 1] < trips[7] + 200);
     if (!relayed) check('the whole file arrives', (await limit(load, 10000)) !== 'late' && got === 3e6);

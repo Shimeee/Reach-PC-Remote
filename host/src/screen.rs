@@ -41,16 +41,19 @@ pub struct Options {
     /// Where to begin when the way there may be slower than `kbps`.
     #[serde(skip)]
     first: Option<u32>,
+    /// On the internet even one picture too many on its way delays every click.
+    #[serde(skip)]
+    careful: bool,
 }
 
 impl Options {
     /// Nobody knows how fast two internet lines are: begin low, then rise.
     pub fn for_internet(self) -> Self {
-        Options { first: Some(2500), ..self }
+        Options { first: Some(2500), careful: true, ..self }
     }
-    /// About 400 kbit/s, shared with the sound.
+    /// About 400 kbit/s, shared with the sound and files. See far::RELAY.
     pub fn for_relay(self) -> Self {
-        Options { height: self.height.min(720), fps: self.fps.min(8), kbps: 240, first: None }
+        Options { height: self.height.min(720), fps: self.fps.min(8), kbps: 170, first: None, careful: true }
     }
 }
 
@@ -66,7 +69,7 @@ struct State {
     key: AtomicBool,
     acked: AtomicU32,
     /// When each unconfirmed frame was sent, and how long confirming took lately.
-    sent: Mutex<VecDeque<(u32, Instant)>>,
+    sent: Mutex<VecDeque<(u32, Instant, usize)>>,
     trips: Mutex<Trips>,
 }
 
@@ -101,6 +104,13 @@ impl Trips {
     fn crowded(&self) -> bool {
         self.last > self.shortest() + CROWDED
     }
+    /// How many bytes may be on their way at this bitrate: what fits the way
+    /// there and back, and a little more. An encoder that is given a film
+    /// sends more than it was told, and frames alone would not show it.
+    fn room(&self, kbps: u32) -> usize {
+        let way = self.shortest().min(Duration::from_millis(500)) + Duration::from_millis(150);
+        (kbps as f32 * 125.0 * way.as_secs_f32()) as usize
+    }
     /// Enough frames to fill the way there and back, and a few more.
     fn in_flight(&self, fps: u32) -> u32 {
         let far = self.shortest().saturating_sub(Duration::from_millis(50)).min(Duration::from_millis(500));
@@ -111,7 +121,7 @@ impl Trips {
 impl Link {
     pub fn ack(&self, seq: u32) {
         let mut sent = self.state.sent.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(&(s, at)) = sent.front() {
+        while let Some(&(s, at, _)) = sent.front() {
             if s > seq {
                 break;
             }
@@ -137,7 +147,7 @@ impl Drop for Link {
 }
 
 pub fn start(o: Options, dev: bool) -> (Link, Receiver<Vec<u8>>) {
-    let o = Options { height: o.height.clamp(240, 2160), fps: o.fps.clamp(5, 60), kbps: o.kbps.clamp(200, 50_000), first: o.first };
+    let o = Options { height: o.height.clamp(240, 2160), fps: o.fps.clamp(5, 60), kbps: o.kbps.clamp(100, 50_000), ..o };
     let state = Arc::new(State::default());
     let (tx, rx) = channel(32);
     let link = Link { state: state.clone(), out: tx.clone() };
@@ -211,6 +221,9 @@ impl Source {
                 let old = *tick;
                 *tick += 1;
                 test_picture(pixels, picture.width as usize, old, *tick);
+                if dev_screen("busy") {
+                    busy(pixels, picture.width as usize, *tick);
+                }
                 picture.paint(pixels);
                 let t = *tick as i32;
                 let pointer = Some(Pointer { x: 200 + t % 600, y: 900, visible: true });
@@ -225,7 +238,7 @@ impl Source {
     }
 }
 
-/// Tests can ask for a screen that stops changing, or for the real one.
+/// Tests can ask for a screen that stops changing, a lively one, or the real one.
 fn dev_screen(kind: &str) -> bool {
     std::env::var("REACH_DEV_SCREEN").is_ok_and(|v| v == kind)
 }
@@ -259,6 +272,21 @@ fn test_picture(px: &mut [u8], w: usize, old: u32, now: u32) {
         for y in h * 3 / 4..h * 3 / 4 + 160 {
             for x in bx..bx + 160 {
                 set(px, x, y, if on { [255, 160, 0] } else { back(x, y) });
+            }
+        }
+    }
+}
+
+/// Something like a film in a window: a third of the screen, never the same.
+fn busy(px: &mut [u8], w: usize, tick: u32) {
+    let h = px.len() / 4 / w;
+    let mut n = tick.wrapping_mul(2_654_435_761);
+    for y in (h / 8..h * 5 / 8).step_by(8) {
+        for x in (w / 8..w * 5 / 8).step_by(8) {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let c = [(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, 255];
+            for row in y..y + 8 {
+                px[(row * w + x) * 4..][..32].copy_from_slice(&c.repeat(8));
             }
         }
     }
@@ -336,11 +364,15 @@ impl Job {
             if !seen || !(dirty || key || polish > 0) || Instant::now() < next {
                 continue;
             }
-            let (most, crowded) = {
+            let (most, room, crowded) = {
                 let t = self.state.trips.lock().unwrap_or_else(|e| e.into_inner());
-                (t.in_flight(self.o.fps), t.crowded())
+                (t.in_flight(self.o.fps), t.room(self.kbps), t.crowded())
             };
-            if self.seq - self.state.acked.load(SeqCst) >= most {
+            let full = self.o.careful && {
+                let sent = self.state.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.iter().map(|f| f.2).sum::<usize>() > room
+            };
+            if full || self.seq - self.state.acked.load(SeqCst) >= most {
                 pace.held = true;
                 continue;
             }
@@ -363,7 +395,7 @@ impl Job {
 
     fn send(&mut self, p: Packet) -> Result<()> {
         self.seq += 1;
-        self.state.sent.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.seq, Instant::now()));
+        self.state.sent.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.seq, Instant::now(), p.data.len()));
         let f = frame(KIND_VIDEO, &[&[p.key as u8], &self.seq.to_be_bytes(), &p.data]);
         self.tx.blocking_send(f).context("the phone left")
     }
@@ -389,7 +421,7 @@ impl Pace {
         let slow = std::mem::take(&mut self.held) && crowded;
         let want = if slow {
             self.good = 0;
-            (now * 7 / 10).max(200)
+            (now * 7 / 10).max(100)
         } else {
             self.good += 1;
             if self.good < 6 {
@@ -421,6 +453,8 @@ mod tests {
         assert_eq!(t.in_flight(30), IN_FLIGHT + 3);
         t.add(ms(240));
         assert!(t.crowded());
+        // 1000 kbit/s for 300 ms.
+        assert_eq!(t.room(1000), 37_500);
         // Another network: the old distance is forgotten in time.
         t.since = Instant::now() - Duration::from_secs(11);
         t.add(ms(400));

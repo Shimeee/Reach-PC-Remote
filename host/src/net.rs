@@ -195,7 +195,7 @@ pub async fn serve(
             stream.get_ref().0.rank(2);
             let _live = via.map(|t| t.live(far::SOUND));
             let out = audio::start(shared.mode.dev, aac);
-            if let Err(e) = pump(stream, &id, &shared, out, |_, _| Ok(())).await {
+            if let Err(e) = pump(stream, &id, &shared, None, out, |_, _| Ok(())).await {
                 log(LOG, &format!("{from} sound: {e:#}"));
             }
         }
@@ -409,7 +409,7 @@ async fn show_screen(
         }
     };
     let (link, out) = screen::start(o, s.mode.dev);
-    let show = pump(stream, id, s, out, |kind, body| {
+    let show = pump(stream, id, s, via, out, |kind, body| {
         match (kind, body) {
             (KIND_ACK, &[a, b, c, d]) => link.ack(u32::from_be_bytes([a, b, c, d])),
             (KIND_JSON, body) => {
@@ -428,10 +428,12 @@ async fn show_screen(
 }
 
 /// Sends what comes out of `out` until the phone hangs up, goes silent or is removed.
+/// `via` is given for pictures, which must not fill up a relay.
 async fn pump(
     stream: Stream,
     id: &str,
     s: &Shared,
+    via: Option<&Arc<Tunnel>>,
     mut out: Receiver<Vec<u8>>,
     mut heard: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
@@ -450,11 +452,17 @@ async fn pump(
                 Err(_) => json_frame(&json!({"t": "pong"})),
             };
             // Flushed one by one: a frame waiting in a buffer is a late frame.
-            timeout(Duration::from_secs(10), async {
-                to.write_all(&frame).await?;
-                to.flush().await
-            })
-            .await??;
+            let slow = via.is_some_and(|t| t.relayed());
+            for piece in frame.chunks(if slow { 2048 } else { frame.len() }) {
+                timeout(Duration::from_secs(10), async {
+                    to.write_all(piece).await?;
+                    to.flush().await
+                })
+                .await??;
+                if let Some(t) = via {
+                    t.rest(piece.len(), far::PICTURE).await;
+                }
+            }
         }
     };
     let receive = async {
@@ -506,7 +514,7 @@ async fn files(mut stream: Stream, id: &str, s: &Shared, via: Option<&Arc<Tunnel
                 })
                 .await??;
                 if let Some(t) = via {
-                    tokio::time::sleep(t.rest(piece.len())).await;
+                    t.rest(piece.len(), t.left()).await;
                 }
             }
         }

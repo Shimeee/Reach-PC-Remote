@@ -17,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
@@ -50,8 +51,8 @@ object Far {
     private const val IDLE_SECONDS = 15L
 
     private val lock = Any()
+    private val making = Any()
     private val clock = Executors.newSingleThreadScheduledExecutor { Thread(it, "reach-far-idle").apply { isDaemon = true } }
-    private var ready = false
     private var endpoint: Endpoint? = null
     private var watcher: ConnectivityManager.NetworkCallback? = null
     @Volatile private var conn: Connection? = null
@@ -68,13 +69,18 @@ object Far {
     }
 
     /** This phone's public key, which the PC learns while the phone is at home. */
-    fun myId(vault: Vault): String = synchronized(lock) {
+    fun myId(vault: Vault): String {
+        // Never waits for `lock`: that is held while the tunnel searches, and a
+        // greeting at home must not hang on the internet.
         vault.farKey?.let { return it.second }
-        load()
-        val secret = ByteArray(32).also(SecureRandom()::nextBytes)
-        val id = SecretKey.fromBytes(secret).public().toString()
-        vault.farKey = secret to id
-        id
+        return synchronized(making) {
+            vault.farKey?.let { return it.second }
+            load()
+            val secret = ByteArray(32).also(SecureRandom()::nextBytes)
+            val id = SecretKey.fromBytes(secret).public().toString()
+            vault.farKey = secret to id
+            id
+        }
     }
 
     /** How the open tunnel goes, or null without one. */
@@ -111,10 +117,8 @@ object Far {
         }
     }
 
-    private fun load() {
-        if (!ready) IrohAndroid.installAndroidContext(app)
-        ready = true
-    }
+    private val loaded by lazy { IrohAndroid.installAndroidContext(app) }
+    private fun load() = loaded
 
     private fun connect(to: FarAddress): Connection {
         conn?.takeIf { target == to && it.closeReason() == null }?.let { return it }
@@ -164,7 +168,10 @@ object Far {
     /** A socket pair inside this phone, because encryption on Android only sits on real sockets. */
     private fun bridge(c: Connection, s: BiStream): Socket {
         val mine = Socket()
-        val other = ServerSocket(0, 4, InetAddress.getLoopbackAddress()).use { door ->
+        val other = ServerSocket().use { door ->
+            // What waits in here already counts as sent.
+            door.receiveBufferSize = 32 * 1024
+            door.bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 4)
             mine.sendBufferSize = 64 * 1024
             mine.connect(door.localSocketAddress, 2000)
             door.soTimeout = 2000

@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
@@ -29,9 +29,9 @@ const ALPN: &[u8] = b"reach/1";
 /// The public relays pass about 400 kbit/s. Above that everything queues up for
 /// seconds, clicks included. So files get what the picture and the sound leave
 /// of this many bytes a second, but at least the smaller number.
-const RELAY: usize = 40_000;
-const RELAY_LEAST: usize = 8_000;
-pub const PICTURE: usize = 28_000;
+const RELAY: usize = 36_000;
+const RELAY_LEAST: usize = 5_000;
+pub const PICTURE: usize = 22_000;
 pub const SOUND: usize = 14_000;
 
 /// What a phone is connected through: the home network or the tunnel.
@@ -75,6 +75,7 @@ pub struct Tunnel {
     pub phone: String,
     /// Bytes a second that pictures and sound need on a relay.
     live: AtomicUsize,
+    since: Instant,
 }
 
 /// Counts as live until dropped.
@@ -97,13 +98,10 @@ impl Tunnel {
         Live(self.clone(), need)
     }
 
-    /// Finding the direct way takes a moment; a picture made for the relay
-    /// would only have to start over.
+    /// A new tunnel needs a moment to find the direct way; a picture made for
+    /// the relay would only have to start over.
     pub async fn settle(&self) {
-        for _ in 0..25 {
-            if !self.relayed() {
-                return;
-            }
+        while self.relayed() && self.since.elapsed() < Duration::from_secs(3) {
             sleep(Duration::from_millis(100)).await;
         }
     }
@@ -117,13 +115,17 @@ impl Tunnel {
         }
     }
 
-    /// How long to wait after sending `n` bytes of a file.
-    pub fn rest(&self, n: usize) -> Duration {
-        if !self.relayed() {
-            return Duration::ZERO;
+    /// What pictures and sound leave for files, in bytes a second.
+    pub fn left(&self) -> usize {
+        RELAY.saturating_sub(self.live.load(SeqCst)).max(RELAY_LEAST)
+    }
+
+    /// Waits after `n` bytes were sent, so that a relay never gets more than
+    /// `rate` bytes a second.
+    pub async fn rest(&self, n: usize, rate: usize) {
+        if self.relayed() {
+            sleep(Duration::from_secs_f64(n as f64 / rate as f64)).await;
         }
-        let rate = RELAY.saturating_sub(self.live.load(SeqCst)).max(RELAY_LEAST);
-        Duration::from_secs_f64(n as f64 / rate as f64)
     }
 }
 
@@ -225,7 +227,7 @@ async fn serve(s: &Arc<Shared>, tls: &TlsAcceptor) -> Result<()> {
                 log(LOG, "far: a stranger was turned away");
                 return conn.close(1u32.into(), b"unknown");
             }
-            let t = Arc::new(Tunnel { conn, phone, live: AtomicUsize::new(0) });
+            let t = Arc::new(Tunnel { conn, phone, live: AtomicUsize::new(0), since: Instant::now() });
             lock(&s.far.tunnels).push(t.clone());
             tunnel(&s, &tls, &t).await;
             lock(&s.far.tunnels).retain(|x| !Arc::ptr_eq(x, &t));
