@@ -14,16 +14,17 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc::Receiver, Semaphore};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc::Receiver, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::far::{Far, Io, Tunnel};
 use crate::input::{self, Button, Event, Mod};
 use crate::store::{self, Store};
 use crate::util::{exe_dir, log};
 use crate::timer::Timers;
-use crate::{audio, helper, local, power, screen};
+use crate::{audio, far, helper, local, power, screen};
 
 pub const PORT: u16 = 47820;
 pub const LOG: &str = "agent.log";
@@ -33,6 +34,7 @@ const KIND_MOVE: u8 = 2;
 const KIND_SCROLL: u8 = 3;
 const KIND_PLACE: u8 = 4;
 const KIND_ACK: u8 = 13;
+pub const KIND_DATA: u8 = 30;
 
 pub struct Mode {
     dir: PathBuf,
@@ -67,7 +69,8 @@ struct Pairing {
 
 pub struct Shared {
     pub mode: Mode,
-    store: Mutex<Store>,
+    pub store: Mutex<Store>,
+    pub far: Far,
     pairing: Mutex<Option<Pairing>>,
     connected: Mutex<Vec<String>>,
     fingerprint: String,
@@ -86,6 +89,11 @@ fn provider() -> rustls::crypto::CryptoProvider {
 }
 
 impl Shared {
+    /// Hears the id of every phone that is removed from now on.
+    pub fn removed(&self) -> broadcast::Receiver<String> {
+        self.removed.subscribe()
+    }
+
     fn keep_awake(&self) {
         // Held until it is sent, so that the newest state is also the last one said.
         let connected = lock(&self.connected);
@@ -100,7 +108,7 @@ impl Shared {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -121,6 +129,7 @@ pub fn run(mode: Mode) -> Result<()> {
         awake,
         transfers: AtomicUsize::new(0),
         timers: Timers::open(&mode.dir),
+        far: Far::new(store.far()),
         input: input::start(mode.dev),
         store: Mutex::new(store),
         pairing: Mutex::new(None),
@@ -137,7 +146,9 @@ pub fn run(mode: Mode) -> Result<()> {
             log(LOG, &format!("listening on port {}", shared.mode.port));
             tokio::spawn(local::serve(shared.clone()));
             tokio::spawn(watch_timer(shared.clone()));
-            accept(listener, TlsAcceptor::from(Arc::new(tls)), shared).await
+            let tls = TlsAcceptor::from(Arc::new(tls));
+            tokio::spawn(far::run(shared.clone(), tls.clone()));
+            accept(listener, tls, shared).await
         },
     )
 }
@@ -154,72 +165,94 @@ async fn accept(listener: TcpListener, tls: TlsAcceptor, shared: Arc<Shared>) ->
             }
         };
         let Ok(slot) = strangers.clone().try_acquire_owned() else { continue };
-        let (tls, shared) = (tls.clone(), shared.clone());
-        tokio::spawn(async move {
-            let hello = timeout(Duration::from_secs(10), greet(tcp, &tls, &shared)).await;
-            drop(slot);
-            match hello {
-                Ok(Ok(Some((stream, id, Role::Screen(o))))) => {
-                    if let Err(e) = show_screen(stream, &id, o, &shared).await {
-                        log(LOG, &format!("{from} screen: {e:#}"));
-                    }
-                }
-                Ok(Ok(Some((stream, id, Role::Sound)))) => {
-                    let out = audio::start(shared.mode.dev);
-                    if let Err(e) = pump(stream, &id, &shared, out, |_, _| Ok(())).await {
-                        log(LOG, &format!("{from} sound: {e:#}"));
-                    }
-                }
-                Ok(Ok(Some((stream, id, Role::Files)))) => {
-                    shared.transfers.fetch_add(1, SeqCst);
-                    shared.keep_awake();
-                    let end = files(stream, &id, &shared).await;
-                    shared.transfers.fetch_sub(1, SeqCst);
-                    shared.keep_awake();
-                    if let Err(e) = end {
-                        log(LOG, &format!("{from} files: {e:#}"));
-                    }
-                }
-                Ok(Ok(Some((stream, id, Role::Control)))) => {
-                    lock(&shared.connected).push(id.clone());
-                    shared.keep_awake();
-                    let end = session(stream, &id, &shared).await;
-                    let mut c = lock(&shared.connected);
-                    if let Some(i) = c.iter().position(|x| *x == id) {
-                        c.swap_remove(i);
-                    }
-                    drop(c);
-                    shared.keep_awake();
-                    let _ = shared.input.send(Event::ReleaseAll);
-                    if let Err(e) = end {
-                        log(LOG, &format!("{from}: {e:#}"));
-                    }
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => log(LOG, &format!("{from} rejected: {e:#}")),
-                Err(_) => log(LOG, &format!("{from} rejected: too slow")),
-            }
-        });
+        let _ = tcp.set_nodelay(true);
+        tokio::spawn(serve(Box::new(tcp), from.to_string(), None, tls.clone(), shared.clone(), Some(slot)));
     }
 }
 
-type Stream = tokio_rustls::server::TlsStream<TcpStream>;
+/// One connection from its greeting to its end. `via` is the tunnel it came
+/// through; `slot` is given back as soon as the phone said who it is.
+pub async fn serve(
+    io: Box<dyn Io>,
+    from: String,
+    via: Option<Arc<Tunnel>>,
+    tls: TlsAcceptor,
+    shared: Arc<Shared>,
+    slot: Option<OwnedSemaphorePermit>,
+) {
+    let via = via.as_ref();
+    // A click must not wait for a picture, nor a picture for a file.
+    let hello = timeout(Duration::from_secs(10), greet(io, &tls, &shared, via)).await;
+    drop(slot);
+    match hello {
+        Ok(Ok(Some((stream, id, Role::Screen(o))))) => {
+            stream.get_ref().0.rank(1);
+            if let Err(e) = show_screen(stream, &id, o, &shared, via).await {
+                log(LOG, &format!("{from} screen: {e:#}"));
+            }
+        }
+        Ok(Ok(Some((stream, id, Role::Sound { aac })))) => {
+            stream.get_ref().0.rank(2);
+            let _live = via.map(|t| t.live());
+            let out = audio::start(shared.mode.dev, aac);
+            if let Err(e) = pump(stream, &id, &shared, out, |_, _| Ok(())).await {
+                log(LOG, &format!("{from} sound: {e:#}"));
+            }
+        }
+        Ok(Ok(Some((stream, id, Role::Files)))) => {
+            shared.transfers.fetch_add(1, SeqCst);
+            shared.keep_awake();
+            let end = files(stream, &id, &shared, via).await;
+            shared.transfers.fetch_sub(1, SeqCst);
+            shared.keep_awake();
+            if let Err(e) = end {
+                log(LOG, &format!("{from} files: {e:#}"));
+            }
+        }
+        Ok(Ok(Some((stream, id, Role::Control)))) => {
+            stream.get_ref().0.rank(3);
+            lock(&shared.connected).push(id.clone());
+            shared.keep_awake();
+            let end = session(stream, &id, &shared).await;
+            let mut c = lock(&shared.connected);
+            if let Some(i) = c.iter().position(|x| *x == id) {
+                c.swap_remove(i);
+            }
+            drop(c);
+            shared.keep_awake();
+            let _ = shared.input.send(Event::ReleaseAll);
+            if let Err(e) = end {
+                log(LOG, &format!("{from}: {e:#}"));
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => log(LOG, &format!("{from} rejected: {e:#}")),
+        Err(_) => log(LOG, &format!("{from} rejected: too slow")),
+    }
+}
+
+type Stream = tokio_rustls::server::TlsStream<Box<dyn Io>>;
 
 /// A phone opens one connection to control and one each for the screen and the
 /// sound, so a big picture never delays a click.
 enum Role {
     Control,
     Screen(screen::Options),
-    Sound,
+    /// Compressed when the phone asks for it.
+    Sound { aac: bool },
     /// One request or one transfer.
     Files,
 }
 
 /// Returns the stream once the phone proved who it is; None after pairing,
 /// because the phone then connects again with its new key.
-async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(Stream, String, Role)>> {
-    tcp.set_nodelay(true)?;
-    let mut stream = tls.accept(tcp).await?;
+async fn greet(
+    io: Box<dyn Io>,
+    tls: &TlsAcceptor,
+    s: &Shared,
+    via: Option<&Arc<Tunnel>>,
+) -> Result<Option<(Stream, String, Role)>> {
+    let mut stream = tls.accept(io).await?;
     let (kind, body) = read_frame(&mut stream, 4096).await?;
     if kind != KIND_JSON {
         bail!("no greeting");
@@ -227,6 +260,7 @@ async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(
     let m: Value = serde_json::from_slice(&body)?;
     let field = |k: &str| m[k].as_str().unwrap_or_default();
     let reply = match field("t") {
+        "pair" if via.is_some() => bail!("pairing only works at home"),
         "pair" => {
             let ok = {
                 // One try per code, right or wrong, so it cannot be guessed.
@@ -244,13 +278,20 @@ async fn greet(tcp: TcpStream, tls: &TlsAcceptor, s: &Shared) -> Result<Option<(
             }
         }
         "hello" => {
-            let known = lock(&s.store).check(field("id"), field("key")).map(|p| p.id.clone());
+            let known = lock(&s.store)
+                .check(field("id"), field("key"))
+                // The tunnel already proved which phone is at its other end.
+                .filter(|p| via.is_none_or(|t| p.far.as_ref() == Some(&t.phone)))
+                .map(|p| p.id.clone());
             if let Some(id) = known {
+                if via.is_none() && lock(&s.store).learn_far(&id, field("far"))? {
+                    log(LOG, &format!("phone {id} may now connect from outside"));
+                }
                 send_json(&mut stream, &json!({"t": "welcome", "pc": pc_info(s)})).await?;
                 let role = match field("role") {
                     "" => Role::Control,
                     "screen" => Role::Screen(serde_json::from_value(m["screen"].clone())?),
-                    "audio" => Role::Sound,
+                    "audio" => Role::Sound { aac: field("codec") == "aac" },
                     "files" => Role::Files,
                     other => bail!("unknown role {other}"),
                 };
@@ -335,14 +376,40 @@ async fn session(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
     }
 }
 
-async fn show_screen(stream: Stream, id: &str, o: screen::Options, s: &Shared) -> Result<()> {
+async fn show_screen(
+    stream: Stream,
+    id: &str,
+    o: screen::Options,
+    s: &Shared,
+    via: Option<&Arc<Tunnel>>,
+) -> Result<()> {
     // A monitor that went to sleep only wakes up for real input.
     if !s.mode.dev {
         let _ = s.input.send(Event::Move(1, 0));
         let _ = s.input.send(Event::Move(-1, 0));
     }
+    let _live = via.map(|t| t.live());
+    let relayed = match via {
+        Some(t) => {
+            t.settle().await;
+            t.relayed()
+        }
+        None => false,
+    };
+    let o = match via {
+        Some(_) if relayed => o.for_relay(),
+        Some(_) => o.for_internet(),
+        None => o,
+    };
+    // The phone opens the picture again, which then fits the other way.
+    let other = async {
+        match via {
+            Some(t) => t.changes(relayed).await,
+            None => std::future::pending().await,
+        }
+    };
     let (link, out) = screen::start(o, s.mode.dev);
-    pump(stream, id, s, out, |kind, body| {
+    let show = pump(stream, id, s, out, |kind, body| {
         match (kind, body) {
             (KIND_ACK, &[a, b, c, d]) => link.ack(u32::from_be_bytes([a, b, c, d])),
             (KIND_JSON, body) => {
@@ -356,8 +423,8 @@ async fn show_screen(stream: Stream, id: &str, o: screen::Options, s: &Shared) -
             _ => {}
         }
         Ok(())
-    })
-    .await
+    });
+    tokio::select! { r = show => r, _ = other => Ok(()) }
 }
 
 /// Sends what comes out of `out` until the phone hangs up, goes silent or is removed.
@@ -406,7 +473,7 @@ async fn pump(
 }
 
 /// Passes everything on to a helper that runs as the signed-in person.
-async fn files(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
+async fn files(mut stream: Stream, id: &str, s: &Shared, via: Option<&Arc<Tunnel>>) -> Result<()> {
     let mut removed = s.removed.subscribe();
     if !lock(&s.store).phones.iter().any(|p| p.id == id) {
         return Ok(());
@@ -423,11 +490,25 @@ async fn files(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
     let (mut from, mut to) = tokio::io::split(stream);
     let send = async {
         while let Some(b) = helper.from.recv().await {
-            timeout(Duration::from_secs(60), async {
-                to.write_all(&b).await?;
-                to.flush().await
-            })
-            .await??;
+            let slow = via.is_some_and(|t| t.relayed());
+            // Small pieces, so that a relay's queue never gets long, and the
+            // phone sees the file move.
+            let pieces = match b[..] {
+                [_, _, _, _, KIND_DATA, ref data @ ..] if slow => {
+                    data.chunks(4096).map(|d| frame(KIND_DATA, &[d])).collect()
+                }
+                _ => vec![b],
+            };
+            for piece in pieces {
+                timeout(Duration::from_secs(60), async {
+                    to.write_all(&piece).await?;
+                    to.flush().await
+                })
+                .await??;
+                if let Some(t) = via {
+                    tokio::time::sleep(t.rest(piece.len())).await;
+                }
+            }
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -462,7 +543,7 @@ async fn watch_timer(s: Arc<Shared>) {
 fn handle(m: Msg, s: &Shared) -> Option<Value> {
     let event = match m {
         // The phone also learns here that a timer went off or came to nothing.
-        Msg::Ping => return Some(json!({"t": "pong", "timer": s.timers.info()})),
+        Msg::Ping => return Some(json!({"t": "pong", "timer": s.timers.info(), "far": s.far.address()})),
         Msg::Button { b, down } => Event::Button(b, down),
         Msg::Text { s } => Event::Text(s),
         Msg::Key { k, mods } => match input::key_by_name(&k) {
@@ -567,6 +648,8 @@ fn pc_info(s: &Shared) -> Value {
         "screen": true,
         "audio": true,
         "files": true,
+        "aac": true,
+        "far": s.far.address(),
         "version": env!("CARGO_PKG_VERSION"),
         "timer": s.timers.info(),
         "addrs": nets.iter().map(|n| n.0.to_string()).collect::<Vec<_>>(),
@@ -590,14 +673,29 @@ pub fn status(s: &Shared) -> Value {
     let phones: Vec<Value> = lock(&s.store)
         .phones
         .iter()
-        .map(|p| json!({"id": p.id, "name": p.name, "connected": connected.contains(&p.id)}))
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "connected": connected.contains(&p.id),
+                "far": p.far.is_some(),
+                "way": p.far.as_ref().and_then(|k| s.far.way(k)),
+            })
+        })
         .collect();
-    json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "pc": pc_info(s), "phones": phones, "pairing": pairing})
+    json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "pc": pc_info(s), "phones": phones, "pairing": pairing, "far": s.far.status()})
 }
 
 pub fn open_pairing(s: &Shared) -> Result<()> {
     let token = store::random(24)?;
     *lock(&s.pairing) = Some(Pairing { token, until: Instant::now() + PAIRING_TIME });
+    Ok(())
+}
+
+pub fn set_far(s: &Shared, on: bool) -> Result<()> {
+    lock(&s.store).set_far(on)?;
+    s.far.set(on);
+    log(LOG, if on { "far: turned on" } else { "far: turned off" });
     Ok(())
 }
 

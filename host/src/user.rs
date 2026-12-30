@@ -23,10 +23,9 @@ use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::net::{frame, json_frame, KIND_JSON};
+use crate::net::{frame, json_frame, KIND_DATA, KIND_JSON};
 use crate::util::Wide;
 
-const KIND_DATA: u8 = 30;
 const CHUNK: usize = 64 * 1024;
 /// The phone takes answers up to 1 MB.
 const MOST: usize = 900_000;

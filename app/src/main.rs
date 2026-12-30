@@ -19,7 +19,7 @@ fn main() {
     tauri::Builder::default()
         // Opening Reach again brings up the window of the one already running.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![status, setup, pair, remove])
+        .invoke_handler(tauri::generate_handler![status, setup, pair, far, remove])
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Open Reach", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -133,6 +133,16 @@ fn setup() -> Result<(), String> {
 #[tauri::command(async)]
 fn pair() -> Result<(), String> {
     elevated(&program_files(), "pair")
+}
+
+/// Opening the PC to the internet needs an administrator; closing it does not.
+#[tauri::command(async)]
+fn far(on: bool) -> Result<(), String> {
+    if on {
+        elevated(&program_files(), "far on")
+    } else {
+        ask(json!({"cmd": "far", "on": false})).map(|_| ())
+    }
 }
 
 #[tauri::command(async)]

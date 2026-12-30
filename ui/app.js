@@ -36,6 +36,16 @@ function paint(s) {
     $('phones').replaceChildren(...(s.phones ?? []).map(row));
   }
   $('empty').hidden = !!s.phones?.length;
+
+  // Not there in an older service that waits for its update.
+  $('far').hidden = !s.far;
+  $('farswitch').setAttribute('aria-checked', String(!!s.far?.on));
+  const later = (s.phones ?? []).filter(p => !p.far).map(p => p.name);
+  $('fartext').textContent = !s.far?.on
+    ? 'Off. Phones connect on your home network only. When this is on, a connection that finds no direct way passes through public relay servers of the iroh project, which cannot read it.'
+    : !s.far.ready ? 'Connecting to the internet…'
+    : later.length ? `On. Connect once at home to finish: ${later.join(', ')}.`
+    : 'On. This PC must be on and awake.';
 }
 
 function row(p) {
@@ -46,7 +56,8 @@ function row(p) {
   name.textContent = p.name;
   name.dir = 'auto';
   const state = document.createElement('span');
-  state.textContent = p.connected ? 'Connected now' : 'Not connected';
+  state.textContent = !p.connected ? 'Not connected'
+    : { direct: 'Connected from outside', relay: 'Connected from outside, through a relay' }[p.way] ?? 'Connected now';
   box.append(name, state);
   const b = document.createElement('button');
   b.textContent = 'Remove';
@@ -78,6 +89,7 @@ async function act(f) {
 document.addEventListener('click', e => {
   const what = e.target.dataset?.do;
   if (what === 'setup' || what === 'pair') act(() => invoke(what));
+  if (what === 'far') act(() => invoke('far', { on: !last.far.on }));
   if (what === 'copy') navigator.clipboard.writeText(last.pairing.code)
     .then(() => { e.target.textContent = 'Copied'; setTimeout(() => (e.target.textContent = 'Copy the code as text'), 2000); });
 });

@@ -22,8 +22,12 @@ use crate::util::log;
 const KIND_VIDEO: u8 = 10;
 const KIND_POINTER: u8 = 11;
 const KIND_SHAPE: u8 = 12;
-/// Frames on their way that the phone has not confirmed yet.
+/// Frames on their way that the phone has not confirmed yet, on a near network.
+/// A longer way holds more of them.
 const IN_FLIGHT: u32 = 5;
+/// How much longer than its shortest lately a trip may take before the network
+/// counts as crowded.
+const CROWDED: Duration = Duration::from_millis(60);
 /// After the screen stops changing, the last picture is sent a few more times:
 /// each pass sharpens what was rushed while it moved.
 const POLISH: u32 = 10;
@@ -34,6 +38,20 @@ pub struct Options {
     height: u32,
     fps: u32,
     kbps: u32,
+    /// Where to begin when the way there may be slower than `kbps`.
+    #[serde(skip)]
+    first: Option<u32>,
+}
+
+impl Options {
+    /// Nobody knows how fast two internet lines are: begin low, then rise.
+    pub fn for_internet(self) -> Self {
+        Options { first: Some(2500), ..self }
+    }
+    /// About 400 kbit/s, shared with the sound.
+    pub fn for_relay(self) -> Self {
+        Options { height: self.height.min(720), fps: self.fps.min(8), kbps: 240, first: None }
+    }
 }
 
 /// The connection's side of a running stream. Dropping it ends the stream.
@@ -49,7 +67,45 @@ struct State {
     acked: AtomicU32,
     /// When each unconfirmed frame was sent, and how long confirming took lately.
     sent: Mutex<VecDeque<(u32, Instant)>>,
-    trip_us: AtomicU32,
+    trips: Mutex<Trips>,
+}
+
+/// How long confirming a frame takes: the latest, and the shortest of the last
+/// ten to twenty seconds, which is the distance without any queue.
+struct Trips {
+    last: Duration,
+    now: Duration,
+    before: Duration,
+    since: Instant,
+}
+
+impl Default for Trips {
+    fn default() -> Self {
+        Trips { last: Duration::ZERO, now: Duration::MAX, before: Duration::MAX, since: Instant::now() }
+    }
+}
+
+impl Trips {
+    fn add(&mut self, t: Duration) {
+        if self.since.elapsed() > Duration::from_secs(10) {
+            self.before = std::mem::replace(&mut self.now, Duration::MAX);
+            self.since = Instant::now();
+        }
+        self.last = t;
+        self.now = self.now.min(t);
+    }
+    fn shortest(&self) -> Duration {
+        let s = self.now.min(self.before);
+        if s == Duration::MAX { Duration::ZERO } else { s }
+    }
+    fn crowded(&self) -> bool {
+        self.last > self.shortest() + CROWDED
+    }
+    /// Enough frames to fill the way there and back, and a few more.
+    fn in_flight(&self, fps: u32) -> u32 {
+        let far = self.shortest().saturating_sub(Duration::from_millis(50)).min(Duration::from_millis(500));
+        IN_FLIGHT + (far.as_secs_f32() * fps as f32).ceil() as u32
+    }
 }
 
 impl Link {
@@ -61,7 +117,7 @@ impl Link {
             }
             sent.pop_front();
             if s == seq {
-                self.state.trip_us.store(at.elapsed().as_micros().min(10_000_000) as u32, SeqCst);
+                self.state.trips.lock().unwrap_or_else(|e| e.into_inner()).add(at.elapsed());
             }
         }
         self.state.acked.fetch_max(seq, SeqCst);
@@ -81,13 +137,13 @@ impl Drop for Link {
 }
 
 pub fn start(o: Options, dev: bool) -> (Link, Receiver<Vec<u8>>) {
-    let o = Options { height: o.height.clamp(240, 2160), fps: o.fps.clamp(5, 60), kbps: o.kbps.clamp(300, 50_000) };
+    let o = Options { height: o.height.clamp(240, 2160), fps: o.fps.clamp(5, 60), kbps: o.kbps.clamp(200, 50_000), first: o.first };
     let state = Arc::new(State::default());
     let (tx, rx) = channel(32);
     let link = Link { state: state.clone(), out: tx.clone() };
     std::thread::spawn(move || {
         unsafe { timeBeginPeriod(1) };
-        let mut job = Job { o, dev, state, tx, seq: 0, kbps: o.kbps };
+        let mut job = Job { o, dev, state, tx, seq: 0, kbps: o.first.unwrap_or(o.kbps).min(o.kbps) };
         let mut waiting = false;
         while !job.over() {
             // Every try gets a new thread: one that follows the desktop to the
@@ -280,7 +336,11 @@ impl Job {
             if !seen || !(dirty || key || polish > 0) || Instant::now() < next {
                 continue;
             }
-            if self.seq - self.state.acked.load(SeqCst) >= IN_FLIGHT {
+            let (most, crowded) = {
+                let t = self.state.trips.lock().unwrap_or_else(|e| e.into_inner());
+                (t.in_flight(self.o.fps), t.crowded())
+            };
+            if self.seq - self.state.acked.load(SeqCst) >= most {
                 pace.held = true;
                 continue;
             }
@@ -293,7 +353,7 @@ impl Job {
             key = false;
             // Behind schedule: go on from now instead of rushing to catch up.
             next = (next + if fresh { step } else { step * 3 }).max(Instant::now());
-            if let Some(kbps) = pace.adjust(self.kbps, self.o.kbps, self.state.trip_us.load(SeqCst)) {
+            if let Some(kbps) = pace.adjust(self.kbps, self.o.kbps, crowded) {
                 self.kbps = kbps;
                 enc.set_kbps(kbps);
             }
@@ -321,15 +381,15 @@ impl Pace {
         Pace { held: false, since: Instant::now(), good: 0 }
     }
 
-    fn adjust(&mut self, now: u32, most: u32, trip_us: u32) -> Option<u32> {
+    fn adjust(&mut self, now: u32, most: u32, crowded: bool) -> Option<u32> {
         if self.since.elapsed() < Duration::from_millis(500) {
             return None;
         }
         self.since = Instant::now();
-        let slow = std::mem::take(&mut self.held) && trip_us > 60_000;
+        let slow = std::mem::take(&mut self.held) && crowded;
         let want = if slow {
             self.good = 0;
-            (now * 7 / 10).max(300)
+            (now * 7 / 10).max(200)
         } else {
             self.good += 1;
             if self.good < 6 {

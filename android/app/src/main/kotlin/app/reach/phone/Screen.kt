@@ -55,7 +55,7 @@ class ScreenLink(private val pc: Pc, private val quality: Quality, private val s
     private fun run() {
         var why: Throwable? = null
         try {
-            val (s, _) = Dial.open(pc.addrs, pc.port, pc.fingerprint)
+            val s = Dial.open(pc, rank = 1).socket
             socket = s
             if (over) return
             // The picture is only current if little of it waits in buffers.

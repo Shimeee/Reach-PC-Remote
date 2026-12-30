@@ -82,6 +82,17 @@ async fn talk(pipe: NamedPipeServer, s: &Shared) -> Result<()> {
             net::remove_phone(s, m["id"].as_str().unwrap_or_default())?;
             net::status(s)
         }
+        // Closing the way from outside is always allowed, opening it is not.
+        Some("far") => {
+            let on = m["on"] == true;
+            let admin = is_admin(HANDLE(pipe.get_ref().as_raw_handle())).unwrap_or(false);
+            if !on || admin || s.mode.dev {
+                net::set_far(s, on)?;
+                net::status(s)
+            } else {
+                json!({"ok": false, "why": "admin"})
+            }
+        }
         Some("pair") => {
             let admin = is_admin(HANDLE(pipe.get_ref().as_raw_handle())).unwrap_or(false);
             if admin || s.mode.dev {

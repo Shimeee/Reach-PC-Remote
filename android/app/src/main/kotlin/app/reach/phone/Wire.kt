@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
@@ -55,46 +56,76 @@ private class Pinned(private val fingerprint: String) : X509TrustManager {
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
 
+/** A connection to the PC. [via] is the address that answered, or null through the tunnel from outside. */
+class Reached(val socket: SSLSocket, val via: String?)
+
 object Dial {
     private const val WAIT_MS = 5000
+    /** Finding the PC over the internet takes longer than asking around at home. */
+    private const val FAR_WAIT_MS = 25_000L
+    /** At home the PC answers well within this, and the tunnel is never started. */
+    private const val HOME_FIRST_MS = 400L
+    @Volatile private var lastWasFar = false
 
-    /** Tries every known address at once and keeps the first one that is really this PC. */
-    fun open(addrs: List<String>, port: Int, fingerprint: String): Pair<SSLSocket, String> {
-        val pool = Executors.newFixedThreadPool(addrs.size.coerceIn(1, 8))
-        val race = ExecutorCompletionService<Pair<SSLSocket, String>>(pool)
-        addrs.forEach { a -> race.submit { secure(a, port, fingerprint) to a } }
+    /** Tries every way to the PC at once and keeps the first one that really is this PC. */
+    fun open(pc: Pc, rank: Int = 0, far: Boolean = true): Reached =
+        open(pc.addrs, pc.port, pc.fingerprint, pc.far?.takeIf { far }, rank)
+
+    private fun open(addrs: List<String>, port: Int, fingerprint: String, far: FarAddress?, rank: Int): Reached {
+        val ways = addrs.map { a -> { Reached(secure(a, port, fingerprint, plain(a, port)), a) } }.toMutableList()
+        val found = AtomicBoolean()
+        if (far != null) ways += {
+            if (!lastWasFar) Thread.sleep(HOME_FIRST_MS)
+            if (found.get()) throw IOException("found at home")
+            Reached(secure("reach.local", port, fingerprint, Far.open(far, rank)), null)
+        }
+        val pool = Executors.newFixedThreadPool(ways.size.coerceIn(1, 9))
+        val race = ExecutorCompletionService<Reached>(pool)
+        ways.forEach { race.submit(it) }
+        val until = System.nanoTime() + (if (far != null) FAR_WAIT_MS else WAIT_MS * 2L) * 1_000_000
         var worst: Throwable = IOException("no answer")
-        var winner: Pair<SSLSocket, String>? = null
+        var winner: Reached? = null
         try {
-            for (i in addrs.indices) {
-                val done = race.poll(WAIT_MS * 2L, TimeUnit.MILLISECONDS) ?: break
+            for (i in ways.indices) {
+                val done = race.poll(until - System.nanoTime(), TimeUnit.NANOSECONDS) ?: break
                 try {
                     winner = done.get()
+                    found.set(true)
                     break
                 } catch (e: ExecutionException) {
-                    if (worst !is WrongPc) worst = e.cause ?: e
+                    // Away from home some stranger's device may have the PC's address. That
+                    // says nothing about the PC as long as there is another way to it.
+                    val wrong = e.cause is WrongPc
+                    if (worst !is WrongPc && !(wrong && far != null)) worst = e.cause ?: e
                 }
             }
         } finally {
             // Whoever finishes later must not leave a socket open.
-            val left = addrs.size
             pool.shutdown()
             Thread {
-                repeat(left) {
-                    val late = race.poll(WAIT_MS * 2L, TimeUnit.MILLISECONDS) ?: return@Thread
-                    runCatching { late.get() }.getOrNull()?.let { if (it !== winner) runCatching { it.first.close() } }
+                repeat(ways.size) {
+                    val late = race.poll(FAR_WAIT_MS, TimeUnit.MILLISECONDS) ?: return@Thread
+                    runCatching { late.get() }.getOrNull()?.let { if (it !== winner) runCatching { it.socket.close() } }
                 }
             }.apply { isDaemon = true }.start()
         }
-        return winner ?: throw worst
+        lastWasFar = (winner ?: throw worst).via == null
+        return winner
     }
 
-    private fun secure(host: String, port: Int, fingerprint: String): SSLSocket {
-        val raw = Socket()
+    private fun plain(host: String, port: Int) = Socket().apply {
         try {
-            raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress(host, port), WAIT_MS)
-            raw.soTimeout = WAIT_MS
+            tcpNoDelay = true
+            connect(InetSocketAddress(host, port), WAIT_MS)
+        } catch (e: IOException) {
+            runCatching { close() }
+            throw e
+        }
+    }
+
+    private fun secure(host: String, port: Int, fingerprint: String, raw: Socket): SSLSocket {
+        try {
+            raw.soTimeout = WAIT_MS * 2
             val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(Pinned(fingerprint)), null) }
             val s = tls.socketFactory.createSocket(raw, host, port, true) as SSLSocket
             try {
@@ -110,25 +141,26 @@ object Dial {
     }
 
     fun pair(code: PairCode, phoneName: String): Pc {
-        val (s, via) = open(code.addrs, code.port, code.fingerprint)
-        s.use {
+        val r0 = open(code.addrs, code.port, code.fingerprint, null, 0)
+        r0.socket.use {
             it.outputStream.write(frame(JSONObject().put("t", "pair").put("token", code.token).put("name", phoneName)))
             val r = DataInputStream(it.inputStream).readJson()
             if (r.getString("t") != "paired") throw Denied(r.optString("why"))
             val pc = r.getJSONObject("pc")
             return Pc(
                 r.getString("id"), r.getString("key"), pc.getString("name"), code.port, code.fingerprint,
-                (listOf(via) + code.addrs + pc.strings("addrs")).distinct(), pc.strings("macs"),
+                (listOfNotNull(r0.via) + code.addrs + pc.strings("addrs")).distinct(), pc.strings("macs"),
+                Pc.far(pc),
             )
         }
     }
 }
 
 /** One live session. Writes happen on their own thread, so touch never waits for the network. */
-class Session(private val pc: Pc, private val events: Events) {
+class Session(private val pc: Pc, private val myId: () -> String, private val useFar: Boolean, private val events: Events) {
     interface Events {
         /** [info] is everything the PC says about itself. */
-        fun up(pc: Pc, info: JSONObject)
+        fun up(pc: Pc, info: JSONObject, away: Boolean)
         fun message(m: JSONObject)
         fun down(why: Throwable?)
     }
@@ -145,11 +177,12 @@ class Session(private val pc: Pc, private val events: Events) {
     private fun run() {
         var why: Throwable? = null
         try {
-            val (s, via) = Dial.open(pc.addrs, pc.port, pc.fingerprint)
+            val r = Dial.open(pc, rank = 3, far = useFar)
+            val s = r.socket
             socket = s
             if (over) return
             val input = DataInputStream(s.inputStream.buffered())
-            s.outputStream.write(frame(JSONObject().put("t", "hello").put("id", pc.id).put("key", pc.key)))
+            s.outputStream.write(frame(JSONObject().put("t", "hello").put("id", pc.id).put("key", pc.key).put("far", myId())))
             val hi = input.readJson()
             if (hi.getString("t") != "welcome") throw Denied(hi.optString("why"))
             val now = hi.getJSONObject("pc")
@@ -158,10 +191,12 @@ class Session(private val pc: Pc, private val events: Events) {
             events.up(
                 pc.copy(
                     name = now.getString("name"),
-                    addrs = (listOf(via) + pc.addrs + now.strings("addrs")).distinct().take(8),
+                    addrs = (listOfNotNull(r.via) + pc.addrs + now.strings("addrs")).distinct().take(8),
                     macs = now.strings("macs").ifEmpty { pc.macs },
+                    far = Pc.far(now),
                 ),
                 now,
+                r.via == null,
             )
             while (true) events.message(input.readJson())
         } catch (e: Exception) {

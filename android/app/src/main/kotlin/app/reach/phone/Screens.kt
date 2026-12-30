@@ -271,7 +271,11 @@ private fun RemoteScreen(r: Remote) {
                     Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
                     Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
                         Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(r.notice ?: r.planned?.let { plannedText(it) } ?: "Connected", color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
+                        Text(r.notice ?: r.planned?.let { plannedText(it) } ?: when (r.away) {
+                            null -> "Connected"
+                            Way.Direct -> "Connected from outside"
+                            Way.Relay -> "Connected from outside, over a slow relay"
+                        }, color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
                     }
                     soundIcon()
                     screenIcon()
@@ -322,7 +326,10 @@ private fun RemoteScreen(r: Remote) {
         ) { r.power(a, forced = true) }
     }
     asking?.let { p ->
-        Confirm("${p.label} ${r.pc?.name.orEmpty()}?", p.ask.orEmpty(), p.label, { asking = null }) { r.power(p.action) }
+        // Nothing on the internet can wake a PC at home.
+        val stuck = if (r.away != null && p.action != "restart") " You are away from home: you cannot turn it on again from here." else ""
+        val ask = if (stuck.isEmpty()) p.ask.orEmpty() else p.ask.orEmpty().removeSuffix(" You can wake it from this phone at home.") + stuck
+        Confirm("${p.label} ${r.pc?.name.orEmpty()}?", ask, p.label, { asking = null }) { r.power(p.action) }
     }
 }
 

@@ -35,4 +35,13 @@ li div { flex: 1; min-width: 0; }
 li b { display: block; text-align: left; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 li span { color: var(--soft); font-size: 13px; }
 li.connected span { color: var(--go); }
+#far { width: 100%; margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
+#far div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#far h2 { margin: 0; }
+#far p { margin: 8px 0 0; }
+#farswitch { flex: none; width: 44px; height: 24px; padding: 0; border-radius: 12px; position: relative; }
+#farswitch::before { content: ""; position: absolute; inset: 3px auto 3px 3px; width: 16px; border-radius: 8px; background: var(--soft); transition: transform .15s; }
+#farswitch[aria-checked=true] { background: var(--go); border-color: var(--go); }
+#farswitch[aria-checked=true]::before { transform: translateX(20px); background: var(--on-go); }
+@media (prefers-reduced-motion: reduce) { #farswitch::before { transition: none; } }
 #error { color: var(--bad); margin-top: 16px; user-select: text; }

@@ -1,7 +1,9 @@
+mod aac;
 mod audio;
 mod capture;
 mod desktop;
 mod encode;
+mod far;
 mod helper;
 mod input;
 mod local;
@@ -34,12 +36,14 @@ fn main() {
         ["install"] => setup::install(),
         ["uninstall"] => setup::uninstall(),
         ["pair"] => local::request(local::PIPE, r#"{"cmd":"pair"}"#).map(|r| println!("{r}")),
+        ["far", "on"] => local::request(local::PIPE, r#"{"cmd":"far","on":true}"#).map(|r| println!("{r}")),
+        ["far", "off"] => local::request(local::PIPE, r#"{"cmd":"far","on":false}"#).map(|r| println!("{r}")),
         ["status"] => local::request(local::PIPE, r#"{"cmd":"status"}"#).map(|r| println!("{r}")),
         ["dev-pair"] => {
             local::request(local::DEV_PIPE, r#"{"cmd":"pair"}"#).map(|r| println!("{r}"))
         }
         _ => {
-            eprintln!("usage: reach-host install | uninstall | pair | status");
+            eprintln!("usage: reach-host install | uninstall | pair | far on | far off | status");
             std::process::exit(2);
         }
     };

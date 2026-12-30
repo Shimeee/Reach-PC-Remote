@@ -20,8 +20,8 @@ android {
         applicationId = "app.reach.phone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4.0"
+        versionCode = 6
+        versionName = "0.5.0"
     }
     signingConfigs {
         if (signing.containsKey("storeFile")) create("release") {
@@ -35,7 +35,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "rules.pro")
             signingConfig = signingConfigs.findByName("release")
         }
     }
@@ -45,6 +45,20 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    // One app per kind of processor: the tunnel's library is big. x86_64 is for the emulator.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = false
+        }
+    }
+    packaging {
+        jniLibs.useLegacyPackaging = true
+        // The same library for PCs.
+        resources.excludes += listOf("win32-x86-64/**", "linux-*/**", "darwin-*/**")
+    }
 }
 
 dependencies {
@@ -53,6 +67,9 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     // Reads the QR code; the camera view comes with it.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // The way to the PC from outside home.
+    implementation("computer.iroh:iroh-android:2.0.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     testImplementation("junit:junit:4.13.2")
     // The real one; the copy for tests on the PC has no code in it.
     testImplementation("org.json:json:20240303")

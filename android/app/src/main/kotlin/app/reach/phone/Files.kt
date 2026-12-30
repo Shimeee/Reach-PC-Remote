@@ -19,7 +19,7 @@ class Refused(val why: String) : IOException("refused: $why")
 
 /** One connection to the part of the PC program that has the signed-in person's rights. */
 class FilesLine(pc: Pc) : Closeable {
-    private val s: SSLSocket = Dial.open(pc.addrs, pc.port, pc.fingerprint).first
+    private val s: SSLSocket = Dial.open(pc).socket
     val input = DataInputStream(s.inputStream.buffered(128 * 1024))
 
     init {

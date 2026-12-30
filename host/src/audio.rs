@@ -1,5 +1,5 @@
-//! What the PC is playing, as plain 16-bit stereo at 48 kHz (1.5 Mbit/s), and
-//! the PC's own volume.
+//! What the PC is playing, as 16-bit stereo at 48 kHz (1.5 Mbit/s, or compressed
+//! for slow lines), and the PC's own volume.
 
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
@@ -16,26 +16,28 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Variant::VT_BLOB;
 
+use crate::aac;
 use crate::net::{frame, LOG};
 use crate::util::log;
 
 const KIND_SOUND: u8 = 20;
+const KIND_AAC: u8 = 21;
 const RATE: usize = 48_000;
 /// 10 ms: 480 stereo samples of 2 x 2 bytes.
 const CHUNK: usize = RATE / 100 * 4;
 
 /// Ends by itself when the receiver is dropped.
-pub fn start(dev: bool) -> Receiver<Vec<u8>> {
+pub fn start(dev: bool, aac: bool) -> Receiver<Vec<u8>> {
     let (tx, rx) = channel(30);
     std::thread::spawn(move || {
         unsafe { timeBeginPeriod(1) };
         if dev {
-            tone(&tx);
+            tone(&tx, aac);
         } else {
             let mut said = String::new();
             while !tx.is_closed() {
                 // Also ends when headphones are plugged in: then listen there.
-                if let Err(e) = listen(&tx) {
+                if let Err(e) = listen(&tx, aac) {
                     let why = format!("sound: {e:#}");
                     if why != said {
                         log(LOG, &why);
@@ -55,21 +57,34 @@ struct Cutter<'a> {
     tx: &'a Sender<Vec<u8>>,
     rest: Vec<u8>,
     silent: u32,
+    aac: Option<aac::Encoder>,
 }
 
-impl Cutter<'_> {
-    fn add(&mut self, pcm: &[u8]) {
+impl<'a> Cutter<'a> {
+    fn new(tx: &'a Sender<Vec<u8>>, aac: bool) -> Result<Self> {
+        let aac = if aac { Some(aac::Encoder::new()?) } else { None };
+        Ok(Cutter { tx, rest: Vec::new(), silent: 0, aac })
+    }
+
+    fn add(&mut self, pcm: &[u8]) -> Result<()> {
         self.rest.extend(pcm);
         while self.rest.len() >= CHUNK {
             let c: Vec<u8> = self.rest.drain(..CHUNK).collect();
             self.silent = if c.iter().all(|b| *b == 0) { self.silent.saturating_add(1) } else { 0 };
             // One second of silence is sent, in case it is only a pause.
             if self.silent <= 100 {
-                if let Err(TrySendError::Full(_)) = self.tx.try_send(frame(KIND_SOUND, &[&c])) {
-                    // The network is stuck. Late sound is useless, so it is lost.
+                let ready = match &mut self.aac {
+                    Some(e) => e.encode(&c)?.iter().map(|p| frame(KIND_AAC, &[p])).collect(),
+                    None => vec![frame(KIND_SOUND, &[&c])],
+                };
+                for f in ready {
+                    if let Err(TrySendError::Full(_)) = self.tx.try_send(f) {
+                        // The network is stuck. Late sound is useless, so it is lost.
+                    }
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -165,26 +180,26 @@ fn output(d: &IMMDevice) -> Result<IAudioClient> {
     Ok(c)
 }
 
-fn listen(tx: &Sender<Vec<u8>>) -> Result<()> {
+fn listen(tx: &Sender<Vec<u8>>, aac: bool) -> Result<()> {
     match programs(std::process::id()) {
         Ok(c) => {
             log(LOG, "sound: listening to the programs");
-            hear(tx, c, None)
+            hear(tx, c, None, aac)
         }
         Err(e) => {
             log(LOG, &format!("sound: listening to the speakers, because {e:#}"));
             let d = speakers()?;
-            hear(tx, output(&d)?, Some(id(&d)?))
+            hear(tx, output(&d)?, Some(id(&d)?), aac)
         }
     }
 }
 
 /// With a device id, returns when Windows starts to use another device.
-fn hear(tx: &Sender<Vec<u8>>, client: IAudioClient, mine: Option<String>) -> Result<()> {
+fn hear(tx: &Sender<Vec<u8>>, client: IAudioClient, mine: Option<String>, aac: bool) -> Result<()> {
     unsafe {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
-        let mut out = Cutter { tx, rest: Vec::new(), silent: 0 };
+        let mut out = Cutter::new(tx, aac)?;
         let mut looked = Instant::now();
         while !tx.is_closed() {
             std::thread::sleep(Duration::from_millis(5));
@@ -193,9 +208,9 @@ fn hear(tx: &Sender<Vec<u8>>, client: IAudioClient, mine: Option<String>) -> Res
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                 let n = frames as usize * 4;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    out.add(&vec![0; n]);
+                    out.add(&vec![0; n])?;
                 } else {
-                    out.add(std::slice::from_raw_parts(data, n));
+                    out.add(std::slice::from_raw_parts(data, n))?;
                 }
                 capture.ReleaseBuffer(frames)?;
             }
@@ -212,13 +227,16 @@ fn hear(tx: &Sender<Vec<u8>>, client: IAudioClient, mine: Option<String>) -> Res
 }
 
 /// A made-up sound for tests: 440 Hz on the left, 880 Hz on the right.
-fn tone(tx: &Sender<Vec<u8>>) {
-    let mut out = Cutter { tx, rest: Vec::new(), silent: 0 };
+fn tone(tx: &Sender<Vec<u8>>, aac: bool) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut out = Cutter::new(tx, aac).expect("AAC");
     let (t0, mut n) = (Instant::now(), 0usize);
     while !tx.is_closed() {
         while n < t0.elapsed().as_millis() as usize * RATE / 1000 {
             let s = |hz: f32| ((n as f32 / RATE as f32 * hz % 1.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
-            out.add(&[s(440.0).to_le_bytes(), s(880.0).to_le_bytes()].concat());
+            let _ = out.add(&[s(440.0).to_le_bytes(), s(880.0).to_le_bytes()].concat());
             n += 1;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -253,9 +271,9 @@ mod tests {
     #[test]
     fn long_silence_is_left_out() {
         let (tx, mut rx) = channel(1000);
-        let mut c = Cutter { tx: &tx, rest: Vec::new(), silent: 0 };
-        c.add(&vec![0; CHUNK * 300]);
-        c.add(&vec![1; CHUNK + 7]);
+        let mut c = Cutter::new(&tx, false).unwrap();
+        c.add(&vec![0; CHUNK * 300]).unwrap();
+        c.add(&vec![1; CHUNK + 7]).unwrap();
         let mut n = 0;
         while let Ok(f) = rx.try_recv() {
             assert_eq!(f.len(), CHUNK + 5);
@@ -289,7 +307,7 @@ mod tests {
             // How loud the tone is in the typical chunk, whatever else is playing.
             let loudness = |open: Box<dyn Fn() -> IAudioClient + Send>| {
                 let (tx, mut rx) = channel(300);
-                let t = std::thread::spawn(move || hear(&tx, open(), None).unwrap());
+                let t = std::thread::spawn(move || hear(&tx, open(), None, false).unwrap());
                 std::thread::sleep(Duration::from_millis(1200));
                 let mut each = Vec::new();
                 while let Ok(f) = rx.try_recv() {

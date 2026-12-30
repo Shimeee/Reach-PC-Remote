@@ -38,6 +38,10 @@ class Remote(private val app: Application) {
     var link by mutableStateOf(Link.Off)
         private set
     var notice by mutableStateOf<String?>(null)
+    /** Set while connected from outside home. */
+    var away by mutableStateOf<Way?>(null)
+        private set
+    private var connectedAway = false
     var pairing by mutableStateOf(false)
         private set
     var speed by mutableFloatStateOf(vault.speed)
@@ -156,6 +160,10 @@ class Remote(private val app: Application) {
 
     fun wake() {
         val target = pc ?: return
+        if (!Far.onLocalNetwork()) {
+            notice = "Turning the PC on works only at home: this phone has to be on the same network."
+            return
+        }
         begin(Link.Waking, 180_000)
         val mine = ++wakes
         Thread {
@@ -191,6 +199,7 @@ class Remote(private val app: Application) {
         closeSound()
         session?.close()
         session = null
+        away = null
     }
 
     private fun dial() {
@@ -198,12 +207,17 @@ class Remote(private val app: Application) {
         lateinit var mine: Session
         // Late news from a session that was already replaced is ignored.
         fun ui(f: () -> Unit) = main.post { if (session === mine) f() }
-        mine = Session(target, object : Session.Events {
-            override fun up(pc: Pc, info: JSONObject) {
+        // Waking works only at home, and there the search over the internet would hold it up.
+        val far = link != Link.Waking
+        val id = { runCatching { Far.myId(vault) }.getOrDefault("") }
+        mine = Session(target, id, far, object : Session.Events {
+            override fun up(pc: Pc, info: JSONObject, away: Boolean) {
                 ui {
                     this@Remote.pc = pc
                     vault.save(pc)
                     link = Link.On
+                    connectedAway = away
+                    seeWay()
                     notice = if (older(info.optString("version"), version)) "Update Reach on the PC too. It still runs an older version." else null
                     hasSound = info.optBoolean("audio")
                     plan(info.optJSONObject("timer"))
@@ -236,6 +250,7 @@ class Remote(private val app: Application) {
         if (link == Link.On) {
             // A short network drop: come back by itself.
             link = Link.Trying
+            away = null
             closeSound()
             mods.clear()
             giveUpAt = now() + 20_000
@@ -246,7 +261,9 @@ class Remote(private val app: Application) {
             val woke = link == Link.Waking
             disconnect()
             notice = if (woke) "The PC did not wake up. Check that its network cable is in and the light next to it stays on while the PC is off."
-            else "The PC is not answering. If it is off, turn it on from here."
+            else if (Far.onLocalNetwork()) "The PC is not answering. If it is off, turn it on from here."
+            else if (pc?.far != null) "The PC is not answering. It has to be on and connected to the internet."
+            else "This phone is not on your home network. To use the PC from outside, turn that on in Reach on the PC, then connect once at home."
         }
     }
 
@@ -257,7 +274,13 @@ class Remote(private val app: Application) {
         }
         when (m.optString("t")) {
             "timer" -> plan(m)
-            "pong" -> m.optJSONObject("timer")?.let(::plan)
+            "pong" -> {
+                m.optJSONObject("timer")?.let(::plan)
+                seeWay()
+                // Switched on or off at the PC since we connected.
+                val now = pc
+                if (now != null && m.has("far") && Pc.far(m) != now.far) pc = now.copy(far = Pc.far(m)).also(vault::save)
+            }
             // While a finger is on the slider, the finger is right.
             "volume" -> if (now() - volumeAt > 700) {
                 volume = m.optDouble("v").toFloat()
@@ -270,6 +293,8 @@ class Remote(private val app: Application) {
             else -> "The PC runs an older version of Reach. Update it there."
         }
     }
+
+    private fun seeWay() { away = if (connectedAway) Far.way() ?: Way.Relay else null }
 
     private fun now() = android.os.SystemClock.elapsedRealtime()
 

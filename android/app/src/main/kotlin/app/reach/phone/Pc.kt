@@ -21,16 +21,25 @@ data class Pc(
     val fingerprint: String,
     val addrs: List<String>,
     val macs: List<String>,
+    /** Set while the PC may be used from outside home. */
+    val far: FarAddress? = null,
 ) {
     fun json() = JSONObject()
         .put("id", id).put("key", key).put("name", name).put("port", port).put("f", fingerprint)
         .put("addrs", JSONArray(addrs)).put("macs", JSONArray(macs))
+        .put("far", far?.let { JSONObject().put("id", it.id).put("relay", it.relay) })
 
     companion object {
         fun of(o: JSONObject) = Pc(
             o.getString("id"), o.getString("key"), o.getString("name"), o.getInt("port"),
             o.getString("f"), o.strings("addrs"), o.strings("macs"),
+            far(o),
         )
+
+        /** What the PC says about being used from outside; null when that is off. */
+        fun far(o: JSONObject): FarAddress? = o.optJSONObject("far")?.let { f ->
+            f.optString("id").takeIf { it.isNotEmpty() }?.let { FarAddress(it, f.optString("relay")) }
+        }
     }
 }
 
@@ -76,22 +85,36 @@ class Vault(context: Context) {
         set(v) = prefs.edit().putBoolean("watch", v).apply()
 
     fun load(): Pc? = try {
-        prefs.getString("pc", null)?.let { saved ->
-            val b = Base64.decode(saved, Base64.NO_WRAP)
-            val c = Cipher.getInstance(MODE)
-            c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, b, 0, 12))
-            Pc.of(JSONObject(String(c.doFinal(b, 12, b.size - 12))))
-        }
+        prefs.getString("pc", null)?.let { Pc.of(JSONObject(String(open(it)))) }
     } catch (_: Exception) {
         null // Unreadable, for example after a restore to another phone: pair again.
     }
 
     fun save(pc: Pc?) {
         if (pc == null) return prefs.edit().remove("pc").apply()
+        prefs.edit().putString("pc", seal(pc.json().toString().toByteArray())).apply()
+    }
+
+    /** This phone's secret and public key for reaching the PC from outside. */
+    var farKey: Pair<ByteArray, String>?
+        get() = try {
+            prefs.getString("far", null)?.let(::open)?.let { it.copyOf(32) to String(it, 32, it.size - 32) }
+        } catch (_: Exception) {
+            null
+        }
+        set(v) = prefs.edit().putString("far", v?.let { seal(it.first + it.second.toByteArray()) }).apply()
+
+    private fun open(sealed: String): ByteArray {
+        val b = Base64.decode(sealed, Base64.NO_WRAP)
+        val c = Cipher.getInstance(MODE)
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, b, 0, 12))
+        return c.doFinal(b, 12, b.size - 12)
+    }
+
+    private fun seal(plain: ByteArray): String {
         val c = Cipher.getInstance(MODE)
         c.init(Cipher.ENCRYPT_MODE, key())
-        val sealed = c.iv + c.doFinal(pc.json().toString().toByteArray())
-        prefs.edit().putString("pc", Base64.encodeToString(sealed, Base64.NO_WRAP)).apply()
+        return Base64.encodeToString(c.iv + c.doFinal(plain), Base64.NO_WRAP)
     }
 
     private fun key(): SecretKey {

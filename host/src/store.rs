@@ -16,10 +16,21 @@ pub struct Phone {
     pub name: String,
     /// SHA-256 of the phone's 32-byte key; the key itself stays on the phone.
     key_hash: String,
+    /// Its public key for connecting from outside, learned at home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Settings {
+    /// Whether phones may connect from outside home.
+    #[serde(default)]
+    far: bool,
 }
 
 pub struct Store {
     dir: PathBuf,
+    settings: Settings,
     pub phones: Vec<Phone>,
 }
 
@@ -53,7 +64,50 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).context("phones.json"),
         };
-        Ok(Store { dir: dir.into(), phones })
+        // Damaged or missing: everything optional is off.
+        let settings = std::fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Ok(Store { dir: dir.into(), settings, phones })
+    }
+
+    pub fn far(&self) -> bool {
+        self.settings.far
+    }
+
+    pub fn set_far(&mut self, on: bool) -> Result<()> {
+        self.settings.far = on;
+        write(&self.dir.join("settings.json"), &serde_json::to_vec_pretty(&self.settings)?)
+    }
+
+    /// This PC's secret for connections from outside, made when first needed.
+    pub fn far_key(&self) -> Result<[u8; 32]> {
+        let p = self.dir.join("far.key");
+        if !p.exists() {
+            let mut b = [0u8; 32];
+            SystemRandom::new().fill(&mut b).map_err(|_| anyhow!("no random source"))?;
+            write(&p, &b)?;
+        }
+        std::fs::read(p)?.try_into().map_err(|_| anyhow!("far.key is damaged"))
+    }
+
+    pub fn knows_far(&self, key: &str) -> bool {
+        self.phones.iter().any(|p| p.far.as_deref() == Some(key))
+    }
+
+    /// Remembers a phone's public key; false if there was nothing new.
+    pub fn learn_far(&mut self, id: &str, key: &str) -> Result<bool> {
+        // 32 bytes in hex, the way iroh writes them.
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        match self.phones.iter_mut().find(|p| p.id == id) {
+            Some(p) if p.far.as_deref() != Some(key) => p.far = Some(key.into()),
+            _ => return Ok(false),
+        }
+        self.save()?;
+        Ok(true)
     }
 
     pub fn identity(&self) -> Result<Identity> {
@@ -79,6 +133,7 @@ impl Store {
             id: id.clone(),
             name: if name.trim().is_empty() { "Phone".into() } else { name },
             key_hash: hash(key.as_bytes()),
+            far: None,
         };
         self.phones.push(phone);
         self.save()?;
@@ -125,7 +180,17 @@ mod tests {
         assert!(s.check("other", &key).is_none());
         assert!(!std::fs::read_to_string(dir.join("phones.json")).unwrap().contains(&key));
 
+        assert!(!s.far());
+        s.set_far(true).unwrap();
+        let far = "ab".repeat(32);
+        assert!(!s.learn_far(&id, "short").unwrap());
+        assert!(s.learn_far(&id, &far).unwrap() && !s.learn_far(&id, &far).unwrap());
+        let secret = s.far_key().unwrap();
+        let mut s = Store::open(&dir).unwrap();
+        assert!(s.far() && s.knows_far(&far) && s.far_key().unwrap() == secret);
+
         s.remove(&id).unwrap();
+        assert!(!s.knows_far(&far));
         assert!(Store::open(&dir).unwrap().check(&id, &key).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
