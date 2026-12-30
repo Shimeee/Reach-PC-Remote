@@ -126,7 +126,7 @@ struct Job {
 
 enum Source {
     Real(Capturer),
-    Test { picture: Picture, pixels: Vec<u8>, tick: u32 },
+    Test { picture: Picture, pixels: Vec<u8>, tick: u32, at: Instant },
 }
 
 impl Source {
@@ -139,8 +139,16 @@ impl Source {
     fn poll(&mut self, ms: u32) -> Result<Change> {
         match self {
             Source::Real(c) => c.poll(ms),
-            Source::Test { picture, pixels, tick } => {
-                std::thread::sleep(Duration::from_millis(ms.min(15) as u64));
+            Source::Test { picture, pixels, tick, at } => {
+                // Like a monitor, it does not change more than 60 times a second.
+                // Painting without a limit buries the graphics card in work.
+                let left = Duration::from_millis(15).saturating_sub(at.elapsed());
+                let wait = Duration::from_millis(ms as u64);
+                std::thread::sleep(left.min(wait));
+                if left > wait {
+                    return Ok(Change::default());
+                }
+                *at = Instant::now();
                 if *tick > 60 && dev_screen("still") {
                     return Ok(Change::default());
                 }
@@ -215,7 +223,7 @@ impl Job {
         let mut source = if made_up {
             let picture = Picture::blank()?;
             let pixels = vec![0; (picture.width * picture.height * 4) as usize];
-            Source::Test { picture, pixels, tick: 0 }
+            Source::Test { picture, pixels, tick: 0, at: Instant::now() }
         } else {
             Source::Real(Capturer::new()?)
         };

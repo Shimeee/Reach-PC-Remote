@@ -54,6 +54,17 @@ else if (kind === 'real') main(async () => {
   const n = a.frames.length, secs = 8;
   console.log('     ', JSON.stringify(a.json), `${(n / secs).toFixed(1)} frames/s, ${(a.frames.reduce((s, f) => s + f.data.length, 0) * 8 / secs / 1e6).toFixed(1)} Mbit/s, pointer ${a.pointers}, shapes ${a.shapes}`);
   check('the real screen arrives, key frame first', n > 0 && a.frames[0].key);
+  // The phone stops confirming for a while, as on a bad network, and comes back.
+  const waits = [];
+  for (let i = 0; i < 5; i++) {
+    a.ack = false; a.c.send(js({ t: 'key' })); await sleep(1000);
+    const before = a.frames.length, at = performance.now();
+    a.ack = true; const b = Buffer.alloc(4); b.writeUInt32BE(a.frames.at(-1).seq); a.c.send(frame(13, b)); a.c.send(js({ t: 'key' }));
+    while (a.frames.length === before && performance.now() - at < 2000) await sleep(2);
+    waits.push(Math.round(performance.now() - at));
+  }
+  console.log('      ms until the picture goes on:', waits.join(', '));
+  check('the picture goes on at once', Math.max(...waits) < 150);
   check('no restarts', a.json.filter(j => j.t === 'screen').length === 1);
   a.c.end();
 });

@@ -429,4 +429,27 @@ mod tests {
         );
         assert!(packets[0].key && packets.len() >= 178);
     }
+
+    /// How long the first picture takes after the screen stood still.
+    #[test]
+    #[ignore]
+    fn wakes_up_quickly() {
+        let p = Picture::blank().unwrap();
+        let mut e = Encoder::new(&p, (1920, 1080), 60, 16_000).unwrap();
+        for pause in [0, 100, 300, 600, 900, 2000, 5000] {
+            for _ in 0..60 {
+                e.encode(&p, false).unwrap();
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            std::thread::sleep(Duration::from_millis(pause));
+            let t: Vec<_> = (0..6)
+                .map(|_| {
+                    let t = Instant::now();
+                    let n = e.encode(&p, false).unwrap().len();
+                    (t.elapsed().as_millis(), n)
+                })
+                .collect();
+            println!("after {pause} ms: (ms, packets) {t:?}");
+        }
+    }
 }
