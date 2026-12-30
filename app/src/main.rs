@@ -2,25 +2,54 @@
 //! The window and tray icon. It holds no secrets and has no special rights: it
 //! asks the service through a pipe, and asks Windows for admin when needed.
 
+mod cast;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+/// Tests run beside the real one and talk to the development agent.
+pub fn dev() -> bool {
+    std::env::var_os("REACH_DEV").is_some()
+}
+
+const PIPE: &str = r"\\.\pipe\reach-host";
+
 fn main() {
-    tauri::Builder::default()
+    let dev = dev();
+    let mut app = tauri::Builder::default();
+    if !dev {
         // Opening Reach again brings up the window of the one already running.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![status, setup, pair, far, remove])
-        .setup(|app| {
+        app = app.plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)));
+    }
+    app.manage(cast::Cast::default())
+        .invoke_handler(tauri::generate_handler![
+            status,
+            setup,
+            pair,
+            far,
+            remove,
+            cast::phone_open,
+            cast::phone_send,
+            cast::phone_title,
+            cast::phone_close,
+            cast::phone_shape
+        ])
+        .setup(move |app| {
+            let pipe = if dev { r"\\.\pipe\reach-host-dev" } else { PIPE };
+            tauri::async_runtime::spawn(cast::wait_for_phones(app.handle().clone(), pipe));
+            if dev {
+                return Ok(());
+            }
             let open = MenuItem::with_id(app, "open", "Open Reach", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             TrayIconBuilder::new()
@@ -49,13 +78,24 @@ fn main() {
         })
         .on_window_event(|w, e| {
             // Closing the window leaves the tray icon; Quit is in its menu.
-            if let WindowEvent::CloseRequested { api, .. } = e {
-                api.prevent_close();
-                let _ = w.hide();
+            match e {
+                WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
+                // Closing the phone's window ends what the phone shows.
+                WindowEvent::Destroyed if w.label() == cast::LABEL => w.state::<cast::Cast>().closed(),
+                _ => {}
             }
         })
-        .run(tauri::generate_context!())
-        .expect("Reach could not start");
+        .build(tauri::generate_context!())
+        .expect("Reach could not start")
+        .run(|_, e| {
+            // Without any window left there is still the tray icon.
+            if let RunEvent::ExitRequested { api, code: None, .. } = e {
+                api.prevent_exit();
+            }
+        });
 }
 
 fn show(app: &AppHandle) {
@@ -82,7 +122,7 @@ fn ask(msg: Value) -> Result<Value, String> {
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(r"\\.\pipe\reach-host")
+        .open(PIPE)
         .map_err(|_| "off".to_string())?;
     f.write_all(format!("{msg}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();

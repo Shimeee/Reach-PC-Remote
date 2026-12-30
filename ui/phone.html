@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Phone</title>
+<link rel="stylesheet" href="phone.css">
+</head>
+<body>
+<main>
+  <canvas id="screen" role="img" aria-label="The phone's screen"></canvas>
+  <p id="note" role="status">Waiting for the picture…</p>
+</main>
+<nav>
+  <button data-go="recents" aria-label="Recent apps" title="Recent apps"><svg viewBox="0 0 24 24"><path d="M7 5v14M12 5v14M17 5v14"/></svg></button>
+  <button data-go="home" aria-label="Home" title="Home (Home key)"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="4"/></svg></button>
+  <button data-go="back" aria-label="Back" title="Back (Esc or right click)"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <span id="only" hidden>View only. Tap “Allow control” on the phone to use the mouse and keyboard.</span>
+</nav>
+<script src="h264.js"></script>
+<script src="phone.js"></script>
+</body>
+</html>

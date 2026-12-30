@@ -48,6 +48,8 @@ main(async () => {
     console.log(`      connected in ${(performance.now() - t0).toFixed(0)} ms`);
     check('but not with a wrong key', (await once(out, { ...hello, key: 'x' }))?.t === 'denied');
     const other = await pair('Other');
+    const show = await open(out); show.send(js({ ...hello, role: 'cast' }));
+    check('nor show its own screen from outside', (await show.next()) === null);
     check('nor as another phone', (await once(out, { t: 'hello', id: other.me.id, key: other.me.key }))?.t === 'denied');
     const code = new URL((await local({ cmd: 'pair' })).pairing.code).searchParams.get('t');
     check('nobody pairs from outside', (await once(out, { t: 'pair', token: code, name: 'Far' }).catch(() => null)) === null);

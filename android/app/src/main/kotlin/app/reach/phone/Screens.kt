@@ -2,12 +2,17 @@ package app.reach.phone
 
 import android.app.Activity
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Surface
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -80,6 +85,9 @@ fun ReachApp(r: Remote) {
                     r.filesOpen -> FilesScreen(r)
                     r.link == Link.On -> RemoteScreen(r)
                     else -> HomeScreen(r)
+                }
+                if (r.link == Link.On) Casting.notice?.let {
+                    LaunchedEffect(it) { r.notice = it; Casting.notice = null }
                 }
                 val s = r.shared
                 if (s != null && r.pc != null) {
@@ -160,6 +168,7 @@ private fun HomeScreen(r: Remote) {
             ) { Text("Connect", fontSize = 17.sp) }
             Wide("Turn on the PC", Modifier.padding(top = 10.dp)) { r.wake() }
             Wide("Files", Modifier.padding(top = 10.dp)) { r.showFiles(true) }
+            CastPart(pc.name)
             Notice(r)
             Text("Pointer speed", Modifier.padding(top = 36.dp), color = Soft)
             Slider(r.speed, r::changeSpeed, valueRange = 0.4f..2.5f, modifier = Modifier.semantics { contentDescription = "Pointer speed" })
@@ -177,6 +186,64 @@ private fun HomeScreen(r: Remote) {
         }
     }
     if (forget) Confirm("Forget ${pc.name}?", "To use it again you will need to scan a new code.", "Forget", { forget = false }) { r.forget() }
+}
+
+/** Starts showing this phone on the PC, or stops it. */
+@Composable
+private fun castStarter(): () -> Unit {
+    val context = LocalContext.current
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { Casting.start(context, it.resultCode, it.data) }
+    return {
+        Casting.notice = null
+        when {
+            Casting.state != Casting.State.Off -> Casting.stop(context)
+            !Far.onLocalNetwork() -> Casting.notice = "Showing this phone on the PC works only at home."
+            else -> ask.launch(Casting.question(context))
+        }
+    }
+}
+
+@Composable
+private fun CastPart(pcName: String) {
+    val cast = castStarter()
+    val context = LocalContext.current
+    var how by remember { mutableStateOf(false) }
+    val state = Casting.state
+    if (state == Casting.State.Off) {
+        Wide("Show this phone on the PC", Modifier.padding(top = 10.dp)) { cast() }
+    } else Column(Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).padding(16.dp)) {
+        Text(if (state == Casting.State.On) "Showing this phone on $pcName" else "Connecting to $pcName…", color = Go, fontSize = 16.sp)
+        Text(
+            if (Hands.live != null) "The PC's mouse and keyboard work here. You can leave this app."
+            else "The PC can only watch. You can leave this app.",
+            Modifier.padding(top = 4.dp, bottom = 12.dp), color = Soft, fontSize = 14.sp, lineHeight = 20.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Choice("Stop", false) { cast() }
+            if (Hands.live == null) Choice("Allow control", false) { how = true }
+        }
+    }
+    Casting.notice?.let { Text(it, Modifier.fillMaxWidth().padding(top = 20.dp), color = Amber, fontSize = 15.sp) }
+    if (how) AlertDialog(
+        onDismissRequest = { how = false },
+        title = { Text("Use this phone from the PC") },
+        text = {
+            Text(
+                "In the next screen open Installed apps, choose “Reach: control from the PC” and turn it on.\n\n" +
+                    "If Android calls it a restricted setting: open App info, tap ⋮ at the top, choose Allow restricted settings, then come back here.\n\n" +
+                    "Android warns that this gives full control. Reach uses it only while this phone is showing on the PC. Some banking apps do not open while it is on; you can turn it off in the same place.",
+                Modifier.verticalScroll(rememberScrollState()),
+            )
+        },
+        confirmButton = { TextButton({ how = false; context.open(Settings.ACTION_ACCESSIBILITY_SETTINGS) }) { Text("Open settings") } },
+        dismissButton = {
+            TextButton({ context.open(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)) }) { Text("App info") }
+        },
+    )
+}
+
+private fun Context.open(what: String, data: Uri? = null) {
+    runCatching { startActivity(Intent(what, data)) }
 }
 
 @Composable
@@ -431,6 +498,9 @@ private fun MediaPanel(r: Remote, close: () -> Unit) {
             }
             FlowRow(Modifier.fillMaxWidth().padding(top = 16.dp), Arrangement.spacedBy(6.dp), Arrangement.spacedBy(6.dp)) {
                 Choice("Files", false) { r.showFiles(true) }
+                val cast = castStarter()
+                val on = Casting.state != Casting.State.Off
+                Choice(if (on) "Stop showing this phone" else "Show this phone on the PC", on) { close(); cast() }
                 Choice("Copy PC's clipboard here", false) { r.clip.toPhone() }
                 Choice("Send my clipboard to the PC", false) { r.clip.toPc() }
             }

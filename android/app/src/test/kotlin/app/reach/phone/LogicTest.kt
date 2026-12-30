@@ -231,4 +231,21 @@ class LogicTest {
         assertEquals(5_000_000_000, got[1].size)
         assertEquals("D:\\x\\صور", Item.all(a, "D:\\x")[0].path)
     }
+
+    @Test fun picturesFitTheirEncoder() {
+        assertEquals(886 to 1920, Casting.fit(1080, 2340))
+        assertEquals(1920 to 886, Casting.fit(2340, 1080))
+        assertEquals(720 to 1280, Casting.fit(720, 1280))
+        assertEquals(720 to 1280, Casting.fit(721, 1281))
+    }
+
+    @Test fun aSwipeStaysAwayFromTheEdges() {
+        for (at in listOf(0.0, 0.05, 0.5, 0.97, 1.0)) for (by in listOf(-5.0, -0.3, -0.1, 0.1, 0.3, 5.0)) {
+            val (a, b) = Reel.swipe(at, by)
+            assertTrue("$at $by", a in 0.119..0.851 && b in 0.119..0.851)
+            // Scrolling down moves the finger up.
+            assertTrue((b - a) * by < 0)
+        }
+        assertEquals(0.5, Reel.swipe(0.5, 0.1).first, 1e-9)
+    }
 }

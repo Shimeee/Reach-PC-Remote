@@ -148,6 +148,8 @@ class Remote(private val app: Application) {
 
     fun forget() {
         disconnect()
+        Casting.stop(app)
+        Casting.notice = null
         Transfers.dropAll()
         browser.reset()
         vault.save(null)

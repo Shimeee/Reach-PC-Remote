@@ -1,6 +1,7 @@
 mod aac;
 mod audio;
 mod capture;
+mod cast;
 mod desktop;
 mod encode;
 mod far;

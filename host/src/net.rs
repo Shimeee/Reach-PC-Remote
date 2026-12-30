@@ -24,7 +24,7 @@ use crate::input::{self, Button, Event, Mod};
 use crate::store::{self, Store};
 use crate::util::{exe_dir, log};
 use crate::timer::Timers;
-use crate::{audio, far, helper, local, power, screen};
+use crate::{audio, cast, far, helper, local, power, screen};
 
 pub const PORT: u16 = 47820;
 pub const LOG: &str = "agent.log";
@@ -77,6 +77,9 @@ pub struct Shared {
     input: Sender<Event>,
     awake: Sender<power::Awake>,
     transfers: AtomicUsize,
+    /// Phones that show their own screen here.
+    casting: AtomicUsize,
+    pub cast: cast::Cast,
     timers: Timers,
     /// Announces the id of a phone that was just removed.
     removed: broadcast::Sender<String>,
@@ -97,7 +100,7 @@ impl Shared {
     fn keep_awake(&self) {
         // Held until it is sent, so that the newest state is also the last one said.
         let connected = lock(&self.connected);
-        let how = if !connected.is_empty() {
+        let how = if !connected.is_empty() || self.casting.load(SeqCst) > 0 {
             power::Awake::Screen
         } else if self.transfers.load(SeqCst) > 0 {
             power::Awake::System
@@ -128,6 +131,8 @@ pub fn run(mode: Mode) -> Result<()> {
     let shared = Arc::new(Shared {
         awake,
         transfers: AtomicUsize::new(0),
+        casting: AtomicUsize::new(0),
+        cast: Default::default(),
         timers: Timers::open(&mode.dir),
         far: Far::new(store.far()),
         input: input::start(mode.dev),
@@ -209,6 +214,16 @@ pub async fn serve(
                 log(LOG, &format!("{from} files: {e:#}"));
             }
         }
+        Ok(Ok(Some((stream, id, Role::Cast)))) => {
+            shared.casting.fetch_add(1, SeqCst);
+            shared.keep_awake();
+            let end = cast::phone(stream, &id, &shared).await;
+            shared.casting.fetch_sub(1, SeqCst);
+            shared.keep_awake();
+            if let Err(e) = end {
+                log(LOG, &format!("{from} cast: {e:#}"));
+            }
+        }
         Ok(Ok(Some((stream, id, Role::Control)))) => {
             stream.get_ref().0.rank(3);
             lock(&shared.connected).push(id.clone());
@@ -231,7 +246,7 @@ pub async fn serve(
     }
 }
 
-type Stream = tokio_rustls::server::TlsStream<Box<dyn Io>>;
+pub type Stream = tokio_rustls::server::TlsStream<Box<dyn Io>>;
 
 /// A phone opens one connection to control and one each for the screen and the
 /// sound, so a big picture never delays a click.
@@ -242,6 +257,8 @@ enum Role {
     Sound { aac: bool },
     /// One request or one transfer.
     Files,
+    /// The phone shows its own screen on this PC.
+    Cast,
 }
 
 /// Returns the stream once the phone proved who it is; None after pairing,
@@ -293,6 +310,7 @@ async fn greet(
                     "screen" => Role::Screen(serde_json::from_value(m["screen"].clone())?),
                     "audio" => Role::Sound { aac: field("codec") == "aac" },
                     "files" => Role::Files,
+                    "cast" if via.is_none() => Role::Cast,
                     other => bail!("unknown role {other}"),
                 };
                 return Ok(Some((stream, id, role)));
@@ -657,6 +675,7 @@ fn pc_info(s: &Shared) -> Value {
         "audio": true,
         "files": true,
         "aac": true,
+        "cast": true,
         "far": s.far.address(),
         "version": env!("CARGO_PKG_VERSION"),
         "timer": s.timers.info(),
