@@ -102,9 +102,7 @@ class Remote(private val app: Application) {
     }
 
     /** After the owner said yes to what another app shared. */
-    fun sendShared() {
-        val s = shared ?: return
-        shared = null
+    fun sendShared(s: Shared) {
         s.text?.let(clip::toPc)
         if (s.files.isNotEmpty()) {
             Transfers.send(app, s.files)

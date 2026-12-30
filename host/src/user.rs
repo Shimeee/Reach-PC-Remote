@@ -77,7 +77,7 @@ impl Line {
 pub fn run(dev: Option<&str>) -> Result<()> {
     let own = |h: RawHandle| ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
     let mut line = Line { from: own(io::stdin().as_raw_handle()), to: own(io::stdout().as_raw_handle()) };
-    let mut me = User { dev: dev.map(PathBuf::from), clip: None };
+    let me = User { dev: dev.map(PathBuf::from) };
     loop {
         let Ok((kind, body)) = line.read() else { return Ok(()) };
         // What is left of an upload that was already refused.
@@ -114,7 +114,6 @@ fn reason(e: &anyhow::Error) -> &'static str {
 struct User {
     /// Tests: the only folder there is, and no real clipboard.
     dev: Option<PathBuf>,
-    clip: Option<String>,
 }
 
 impl User {
@@ -135,7 +134,7 @@ impl User {
         }
     }
 
-    fn answer(&mut self, ask: Ask, line: &mut Line) -> Result<Option<Value>> {
+    fn answer(&self, ask: Ask, line: &mut Line) -> Result<Option<Value>> {
         Ok(Some(match ask {
             Ask::Ping => json!({"t": "pong"}),
             Ask::List { path } if path.is_empty() => self.roots(),
@@ -152,7 +151,10 @@ impl User {
                 return put(&dir, &name, size, &id, line);
             }
             Ask::Clip => {
-                let s = if self.dev.is_some() { self.clip.clone() } else { clipboard()? };
+                let s = match &self.dev {
+                    Some(d) => fs::read_to_string(d.with_extension("clip")).ok(),
+                    None => clipboard()?,
+                };
                 let s = s.filter(|s| !s.is_empty()).ok_or(Why("empty"))?;
                 if s.len() > MOST / 2 {
                     return Err(Why("big").into());
@@ -161,10 +163,9 @@ impl User {
             }
             Ask::Copy { s } => {
                 let s = s.replace("\r\n", "\n").replace('\n', "\r\n");
-                if self.dev.is_some() {
-                    self.clip = Some(s);
-                } else {
-                    copy(&s)?;
+                match &self.dev {
+                    Some(d) => fs::write(d.with_extension("clip"), s)?,
+                    None => copy(&s)?,
                 }
                 json!({"t": "done"})
             }
@@ -243,7 +244,7 @@ fn list(dir: &Path) -> Result<Value> {
         // Comes with the listing on Windows, so this does not open every file.
         let (Ok(m), Ok(name)) = (e.metadata(), e.file_name().into_string()) else { continue };
         let hidden = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
-        if m.file_attributes() & hidden != 0 {
+        if m.file_attributes() & hidden != 0 || ours(&name) {
             continue;
         }
         all.push((!m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0, name.to_lowercase(), name, m));
@@ -356,11 +357,15 @@ fn put(dir: &Path, name: &str, size: i64, id: &str, line: &mut Line) -> Result<O
     }
 }
 
+/// Half a file that is still on its way from a phone.
+fn ours(name: &str) -> bool {
+    name.strip_prefix("reach-").and_then(|n| n.strip_suffix(".part")).is_some_and(|id| part_name(id).is_ok())
+}
+
 /// Parts nobody came back for.
 fn clean(dir: &Path) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let ours = name.strip_prefix("reach-").and_then(|n| n.strip_suffix(".part")).is_some_and(|id| part_name(id).is_ok());
+        let ours = ours(&e.file_name().to_string_lossy());
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if ours && old.is_some_and(|t| t > Duration::from_secs(2 * 24 * 3600)) {
             let _ = fs::remove_file(e.path());
@@ -496,6 +501,27 @@ mod tests {
         }
         let long = safe(&("ص".repeat(400) + ".jpeg"));
         assert!(long.chars().count() == 150 && long.ends_with(".jpeg"));
+    }
+
+    /// On a window station of its own, which has its own clipboard: the real one
+    /// is not touched. Run alone, because it moves the whole process there.
+    #[test]
+    #[ignore]
+    fn clipboard_text_survives() {
+        use windows::Win32::System::StationsAndDesktops::*;
+        unsafe {
+            let before = GetClipboardSequenceNumber();
+            let station = CreateWindowStationW(None, 0, 0x37F, None).unwrap();
+            SetProcessWindowStation(station).unwrap();
+            let desk = CreateDesktopW(w!("test"), None, None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None).unwrap();
+            SetThreadDesktop(desk).unwrap();
+            assert_ne!(GetClipboardSequenceNumber(), before, "must not be the real clipboard");
+        }
+        assert_eq!(clipboard().unwrap(), None);
+        for text in ["أهلاً\r\nسطر 😀", "x", &"ص".repeat(100_000)] {
+            copy(text).unwrap();
+            assert_eq!(clipboard().unwrap().as_deref(), Some(text));
+        }
     }
 
     #[test]

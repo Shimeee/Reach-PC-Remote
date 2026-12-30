@@ -91,8 +91,8 @@ fun ReachApp(r: Remote) {
                     Confirm(
                         "Send $what to ${r.pc?.name}?",
                         if (s.files.isNotEmpty()) "It goes to the Downloads folder on the PC." else "It goes to the PC's clipboard, ready to paste there.",
-                        "Send", { r.shared = null }, r::sendShared,
-                    )
+                        "Send", { r.shared = null },
+                    ) { r.sendShared(s) }
                 }
             }
         }

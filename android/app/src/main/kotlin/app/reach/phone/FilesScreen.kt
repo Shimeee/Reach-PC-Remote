@@ -90,7 +90,7 @@ private fun Entry(i: Item, open: () -> Unit) = Row(
 ) {
     Icon(painterResource(if (i.folder) R.drawable.ic_folder else R.drawable.ic_file), null, tint = if (i.folder) Go else Soft)
     Column(Modifier.weight(1f).padding(start = 16.dp)) {
-        Text(i.name, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Left)
+        Text(i.name, Modifier.fillMaxWidth(), maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Left)
         if (!i.folder) Text(
             sizeText(i.size) + "  ·  " + day.format(Instant.ofEpochSecond(i.time).atZone(ZoneId.systemDefault())), color = Soft, fontSize = 13.sp,
         )
@@ -110,7 +110,7 @@ private fun TransferList() = Column(Modifier.fillMaxWidth().background(Card)) {
         items(Transfers.all.asReversed(), { it.id }) { t ->
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(t.name ?: "File", fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Left)
+                    Text(t.name ?: "File", Modifier.fillMaxWidth(), fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Left)
                     Text(
                         when (t.step) {
                             Step.Waiting -> "Waiting"
