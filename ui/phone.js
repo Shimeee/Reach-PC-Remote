@@ -1,6 +1,6 @@
 // The phone's screen in a window. Frames in both directions are a length (u32,
 // big endian, counting the kind), a kind and a body:
-//   from the phone  1 JSON: phone {name}, size {width, height}, control {on, typing},
+//   from the phone  1 JSON: phone {name}, size {width, height}, control {on, typing, can (be allowed)},
 //                     nofield (nothing to type into), bye; pong is only a sign of life.
 //                     Reach itself adds gone when the connection is lost
 //                   10 picture: 1 for a key frame, number (u32), H.264 (Annex B)
@@ -84,6 +84,7 @@ const heard = {
     typing = m.typing;
     document.body.classList.toggle('view', !control);
     $('only').hidden = control;
+    if (m.can === false) $('only').textContent = 'View only. This version of the phone app only shows the screen.';
   },
   nofield() { hint('Tap a text field on the phone first.'); },
   bye() { invoke('phone_close'); },

@@ -1,11 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ink">#14171A</color>
-    <color name="brand">#0B6E5F</color>
+    <color name="ink">#0F1526</color>
     <style name="Reach" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/ink</item>
-        <item name="android:colorAccent">#5FD6BF</item>
+        <item name="android:colorAccent">#FFC24B</item>
     </style>
-    <string name="hands_summary">Use this phone from the PC</string>
-    <string name="hands_about">Lets the mouse and keyboard of your PC touch and type on this phone, only while you are showing its screen there. Reach does not read your screen through this.</string>
 </resources>

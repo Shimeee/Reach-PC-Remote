@@ -51,7 +51,7 @@ fun FilesScreen(r: Remote) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(R.drawable.ic_back, "Back", onClick = back)
             Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
-                Text(b.way.lastOrNull()?.name ?: "Files", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(b.way.lastOrNull()?.name ?: "Files", fontFamily = Brand, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("On ${r.pc?.name.orEmpty()}", color = Soft, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Button({ pick.launch(arrayOf("*/*")) }, Modifier.padding(end = 6.dp), shape = RoundedCornerShape(12.dp)) { Text("Send files") }
@@ -102,7 +102,7 @@ private fun TransferList() = Column(Modifier.fillMaxWidth().background(Card)) {
     val context = LocalContext.current
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         val left = Transfers.all.count { it.step == Step.Waiting || it.step == Step.Running }
-        Text(if (left == 0) "Finished" else "Copying, $left left", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+        Text(if (left == 0) "Finished" else "Copying, $left left", Modifier.weight(1f), fontFamily = Brand, fontWeight = FontWeight.SemiBold)
         if (left == 0) TextButton({ Transfers.clear() }) { Text("Clear") } else TextButton({ Transfers.dropAll() }) { Text("Cancel all") }
     }
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 230.dp)) {

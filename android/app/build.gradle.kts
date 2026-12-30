@@ -20,8 +20,8 @@ android {
         applicationId = "app.reach.phone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.6.0"
+        versionCode = 8
+        versionName = "0.7.0"
     }
     signingConfigs {
         if (signing.containsKey("storeFile")) create("release") {
@@ -30,6 +30,14 @@ android {
             keyAlias = "reach"
             keyPassword = signing.getProperty("password")
         }
+    }
+    // The same app twice, one can be installed over the other. See src/view/.../Hands.kt.
+    // Another address for the file that names the newest version, to try the update button.
+    defaultConfig.buildConfigField("String", "UPDATES", "\"${project.findProperty("updates") ?: ""}\"")
+    flavorDimensions += "pc"
+    productFlavors {
+        create("view") { isDefault = true }
+        create("control")
     }
     buildTypes {
         release {
@@ -44,7 +52,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     // One app per kind of processor: the tunnel's library is big. x86_64 is for the emulator.
     splits {
         abi {

@@ -7,17 +7,17 @@ import { join } from 'node:path';
 import { sleep } from './phone.mjs';
 
 const port = 9333;
-export function reach() {
+export function reach({ build = 'release', env = {} } = {}) {
   const data = mkdtempSync(join(tmpdir(), 'reach-window-'));
-  const app = spawn(join(import.meta.dirname, '../target/release/Reach.exe'), [], {
-    env: { ...process.env, REACH_DEV: '1', WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` },
+  const app = spawn(join(import.meta.dirname, `../target/${build}/Reach.exe`), [], {
+    env: { ...process.env, ...env, REACH_DEV: '1', WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` },
   });
   return {
     app,
-    async page(ms = 10000) {
+    async page(ms = 10000, name = 'phone') {
       for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
         const list = await fetch(`http://127.0.0.1:${port}/json`).then(r => r.json()).catch(() => []);
-        const t = list.find(t => t.url.endsWith('/phone.html'));
+        const t = list.find(t => t.url.endsWith(name === 'index' ? '/' : `/${name}.html`));
         if (t) return connect(t.webSocketDebuggerUrl);
       }
       return null;

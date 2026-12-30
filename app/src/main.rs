@@ -3,6 +3,8 @@
 //! asks the service through a pipe, and asks Windows for admin when needed.
 
 mod cast;
+mod service;
+mod update;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -22,6 +24,9 @@ pub fn dev() -> bool {
     std::env::var_os("REACH_DEV").is_some()
 }
 
+/// How Windows starts Reach at sign-in: only the tray icon, no window.
+const HIDDEN: &str = "--hidden";
+
 const PIPE: &str = r"\\.\pipe\reach-host";
 
 fn main() {
@@ -29,12 +34,21 @@ fn main() {
     let mut app = tauri::Builder::default();
     if !dev {
         // Opening Reach again brings up the window of the one already running.
-        app = app.plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)));
+        app = app.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|a| a == HIDDEN) {
+                show(app);
+            }
+        }));
     }
-    app.manage(cast::Cast::default())
+    app.plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(cast::Cast::default())
+        .manage(update::News::default())
         .invoke_handler(tauri::generate_handler![
             status,
             setup,
+            start,
+            auto,
+            update::update,
             pair,
             far,
             remove,
@@ -47,19 +61,32 @@ fn main() {
         .setup(move |app| {
             let pipe = if dev { r"\\.\pipe\reach-host-dev" } else { PIPE };
             tauri::async_runtime::spawn(cast::wait_for_phones(app.handle().clone(), pipe));
+            tauri::async_runtime::spawn(update::watch(app.handle().clone()));
             if dev {
+                if std::env::var_os("REACH_WINDOW").is_some() {
+                    show(app.handle());
+                }
                 return Ok(());
             }
             let open = MenuItem::with_id(app, "open", "Open Reach", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            TrayIconBuilder::new()
+            let newer = MenuItem::with_id(app, "update", "Up to date", false, None::<&str>)?;
+            *app.state::<update::News>().line.lock().unwrap() = Some(newer.clone());
+            TrayIconBuilder::with_id("reach")
                 .icon(app.default_window_icon().cloned().ok_or("no icon")?)
                 .tooltip("Reach")
-                .menu(&Menu::with_items(app, &[&open, &quit])?)
+                .menu(&Menu::with_items(app, &[&open, &newer, &quit])?)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
-                    "open" => show(app),
-                    "quit" => app.exit(0),
+                    // The window shows how far it is, and what went wrong.
+                    "open" | "update" => show(app),
+                    "quit" => {
+                        // Whoever keeps Reach from starting by itself expects Quit to end it.
+                        if service::state().is_some_and(|s| s.running && !s.auto) {
+                            let _ = service::stop();
+                        }
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
@@ -73,7 +100,12 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            show(app.handle());
+            if service::state().is_some_and(|s| !s.running) {
+                let _ = service::start();
+            }
+            if !std::env::args().any(|a| a == HIDDEN) {
+                show(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|w, e| {
@@ -107,7 +139,7 @@ fn show(app: &AppHandle) {
     }
     let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Reach")
-        .inner_size(420.0, 640.0)
+        .inner_size(420.0, 720.0)
         .min_inner_size(380.0, 560.0)
         .center()
         .build();
@@ -131,9 +163,11 @@ fn ask(msg: Value) -> Result<Value, String> {
 }
 
 /// `state`: "none" (not set up), "off" (set up, not answering) or "on".
+/// `auto`: whether it starts with Windows; null without a service.
 #[tauri::command(async)]
-fn status() -> Value {
-    match ask(json!({"cmd": "status"})) {
+fn status(news: tauri::State<update::News>) -> Value {
+    let service = service::state();
+    let mut v = match ask(json!({"cmd": "status"})) {
         Ok(mut v) => {
             if let Some(code) = v["pairing"]["code"].as_str() {
                 v["pairing"]["qr"] = qr(code).into();
@@ -142,8 +176,13 @@ fn status() -> Value {
             v["outdated"] = (v["version"] != env!("CARGO_PKG_VERSION")).into();
             v
         }
-        Err(_) => json!({"state": if program_files().exists() { "off" } else { "none" }}),
-    }
+        Err(_) => json!({"state": if service.is_some() { "off" } else { "none" }}),
+    };
+    v["stopped"] = service.as_ref().is_some_and(|s| !s.running).into();
+    v["auto"] = service.map(|s| s.auto).into();
+    v["app"] = env!("CARGO_PKG_VERSION").into();
+    v["update"] = news.version().into();
+    v
 }
 
 /// The QR code as one SVG path, drawn by the page in its own colors.
@@ -163,11 +202,24 @@ fn qr(text: &str) -> Value {
 
 #[tauri::command(async)]
 fn setup() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("reach-host.exe");
+    let mut exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("reach-host.exe");
+    if !exe.exists() {
+        exe = program_files();
+    }
     if !exe.exists() {
         return Err("reach-host.exe is missing next to Reach.exe".into());
     }
     elevated(&exe, "install")
+}
+
+#[tauri::command(async)]
+fn start() -> Result<(), String> {
+    service::start().map_err(|e| e.message())
+}
+
+#[tauri::command(async)]
+fn auto(on: bool) -> Result<(), String> {
+    elevated(&program_files(), if on { "auto on" } else { "auto off" })
 }
 
 #[tauri::command(async)]

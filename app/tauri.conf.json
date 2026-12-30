@@ -1,13 +1,35 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Reach",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "identifier": "app.reach.pc",
-  "build": { "frontendDist": "../ui" },
+  "build": {
+    "frontendDist": "../ui"
+  },
   "app": {
     "withGlobalTauri": true,
     "windows": [],
-    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'" }
+    "security": {
+      "csp": "default-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'"
+    }
   },
-  "bundle": { "active": false, "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"] }
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNCMzdBMkFBNjQ5QjlGQ0MKUldUTW41dGtxcUkzTzBZdWQ0SXB6bTVoYlVHbFhaS0pNZ1NUc2VjbEZadXJ2UE5hV3VvMmR0Y3gK",
+      "endpoints": [
+        "https://github.com/Shimeee/Reach-PC-Remote/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
 }

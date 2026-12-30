@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         Transfers.visible = true
+        News.look()
         if (resume) holder.remote.connect()
         resume = false
     }

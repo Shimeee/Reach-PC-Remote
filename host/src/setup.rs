@@ -5,7 +5,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use windows::Win32::Foundation::ERROR_SERVICE_EXISTS;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SERVICE_EXISTS, ERROR_SUCCESS, HLOCAL};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Services::*;
 
 use crate::net::PORT;
@@ -13,6 +17,14 @@ use crate::util::Wide;
 
 const SERVICE: &str = "Reach";
 const RULE: &str = "Reach";
+/// This file in the data folder means: do not start with Windows. It outlives a reinstall.
+const BY_HAND: &str = "by-hand";
+/// Where the installer notes the folder of Reach.exe.
+const INSTALLED: &str = r"Software\Shimeee\Reach";
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Windows' usual rights, and signed-in people may also start and stop Reach (RP, WP).
+/// Never DC for them: it would let them choose what SYSTEM runs.
+const RIGHTS: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 
 /// Program Files: other programs cannot swap what SYSTEM runs from there.
 fn install_dir() -> PathBuf {
@@ -31,24 +43,83 @@ pub fn install() -> Result<()> {
     }
     protect_data(&dir.join("data"))?;
     firewall(&exe)?;
-    create(&exe)
+    create(&exe)?;
+    // An update keeps what was chosen before.
+    auto(!by_hand().exists())
 }
 
-pub fn uninstall() -> Result<()> {
+/// `data`: also the keys and the paired phones. Without it they are there again after
+/// the next installation, which an update relies on.
+pub fn uninstall(data: bool) -> Result<()> {
     stop()?;
     with_service(DELETE_AND_QUERY, |svc| unsafe { DeleteService(svc).context("DeleteService") })?;
     let _ = netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={RULE}")]);
+    with_tray(false)?;
     let dir = install_dir();
     // Only our own files; anything else someone put there stays.
     for f in ["reach-host.exe", "service.log", "agent.log", "error.log"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
-    for f in ["cert.der", "private.key", "phones.json", "timer.json", "settings.json", "far.key"] {
+    if !data {
+        return Ok(());
+    }
+    for f in ["cert.der", "private.key", "phones.json", "timer.json", "settings.json", "far.key", BY_HAND] {
         let _ = std::fs::remove_file(dir.join("data").join(f));
     }
     let _ = std::fs::remove_dir(dir.join("data"));
     let _ = std::fs::remove_dir(&dir);
     Ok(())
+}
+
+/// With Windows: the service and the tray icon start by themselves. Otherwise both
+/// wait until someone opens Reach.
+pub fn auto(on: bool) -> Result<()> {
+    let start = if on { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
+    with_service(SERVICE_CHANGE_CONFIG, |svc| unsafe {
+        let same = SERVICE_NO_CHANGE;
+        ChangeServiceConfigW(svc, ENUM_SERVICE_TYPE(same), start, SERVICE_ERROR(same), None, None, None, None, None, None, None)
+            .context("ChangeServiceConfig")
+    })?;
+    if on {
+        let _ = std::fs::remove_file(by_hand());
+    } else {
+        std::fs::write(by_hand(), "")?;
+    }
+    with_tray(on)
+}
+
+fn by_hand() -> PathBuf {
+    install_dir().join("data").join(BY_HAND)
+}
+
+/// The tray icon at every sign-in. Only an installed Reach.exe has a fixed place.
+fn with_tray(on: bool) -> Result<()> {
+    let (run, name) = (Wide::new(RUN), Wide::new("Reach"));
+    let app = installed_app().filter(|_| on);
+    let done = unsafe {
+        match app {
+            Some(app) => {
+                let line: Vec<u16> = format!("\"{}\" --hidden\0", app.display()).encode_utf16().collect();
+                RegSetKeyValueW(HKEY_LOCAL_MACHINE, run.ptr(), name.ptr(), REG_SZ.0, Some(line.as_ptr() as *const _), line.len() as u32 * 2)
+            }
+            None => RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, run.ptr(), name.ptr()),
+        }
+    };
+    if done != ERROR_SUCCESS && done != ERROR_FILE_NOT_FOUND {
+        done.ok().context("the entry that starts the tray icon")?;
+    }
+    Ok(())
+}
+
+fn installed_app() -> Option<PathBuf> {
+    let key = Wide::new(INSTALLED);
+    let mut buf = [0u16; 1024];
+    let mut len = size_of_val(&buf) as u32;
+    let read = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.ptr(), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
+    };
+    let app = PathBuf::from(String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)])).join("Reach.exe");
+    (read == ERROR_SUCCESS && app.exists()).then_some(app)
 }
 
 const DELETE_AND_QUERY: u32 = 0x0001_0000 | SERVICE_QUERY_STATUS;
@@ -146,6 +217,7 @@ fn create(exe: &Path) -> Result<()> {
             }
             Err(e) => return Err(e).context("CreateService"),
         };
+        allow_starting(svc)?;
         let mut about =
             Wide::new("Lets your paired phones see and control this PC, also at the sign-in screen.");
         let d = SERVICE_DESCRIPTIONW { lpDescription: windows::core::PWSTR(about.as_mut().as_mut_ptr()) };
@@ -166,7 +238,19 @@ fn create(exe: &Path) -> Result<()> {
     }
 }
 
-fn stop() -> Result<()> {
+/// So that opening Reach can start the service without asking for an administrator.
+fn allow_starting(svc: SC_HANDLE) -> Result<()> {
+    unsafe {
+        let sddl = Wide::new(RIGHTS);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.ptr(), SDDL_REVISION_1, &mut sd, None)?;
+        let set = SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        set.context("SetServiceObjectSecurity")
+    }
+}
+
+pub fn stop() -> Result<()> {
     with_service(SERVICE_STOP | SERVICE_QUERY_STATUS, |svc| unsafe {
         let mut st = SERVICE_STATUS::default();
         let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
@@ -197,5 +281,25 @@ fn with_service(access: u32, f: impl FnOnce(SC_HANDLE) -> Result<()>) -> Result<
         };
         let _ = CloseServiceHandle(scm);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn people_may_start_reach_but_not_change_what_runs() {
+        unsafe {
+            let sddl = Wide::new(RIGHTS);
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.ptr(), SDDL_REVISION_1, &mut sd, None).unwrap();
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        let people = RIGHTS.split('(').find(|a| a.contains(";;;IU)")).unwrap();
+        let rights: Vec<&str> = people.split(';').nth(2).unwrap().as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        assert!(rights.contains(&"RP") && rights.contains(&"WP"));
+        // Change the program, delete, change rights, take over.
+        assert!(!["DC", "SD", "WD", "WO"].iter().any(|r| rights.contains(r)));
     }
 }

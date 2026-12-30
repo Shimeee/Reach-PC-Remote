@@ -17,6 +17,7 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import androidx.core.graphics.ColorUtils
 import kotlin.math.hypot
 
 /** The touch surface. Dots around the finger light up, so you can see it is following. */
@@ -60,19 +61,26 @@ class TouchpadView(context: Context, out: Touchpad.Out) : View(context) {
     override fun onDraw(c: Canvas) {
         val step = 26 * dp
         val reach = 95 * dp
-        val lit = if (pad.dragging) Color.rgb(255, 196, 107) else Color.rgb(95, 214, 191)
+        // Like the sunrise on the home screen: yellow under the finger, red further out.
+        val (inner, outer) = if (pad.dragging) CORAL to PLUM else SUN to CORAL
         var y = (height % step) / 2
         while (y < height) {
             var x = (width % step) / 2
             while (x < width) {
                 val near = fingers.maxOfOrNull { 1 - hypot(it.x - x, it.y - y) / reach }?.coerceAtLeast(0f) ?: 0f
-                dot.color = if (near > 0) lit else Color.rgb(58, 65, 71)
+                dot.color = if (near > 0) ColorUtils.blendARGB(outer, inner, near) else Color.rgb(49, 61, 100)
                 dot.alpha = if (near > 0) (90 + 165 * near).toInt() else 255
                 c.drawCircle(x, y, (1.4f + 2.2f * near) * dp, dot)
                 x += step
             }
             y += step
         }
+    }
+
+    private companion object {
+        val SUN = Color.rgb(255, 194, 75)
+        val CORAL = Color.rgb(238, 109, 89)
+        val PLUM = Color.rgb(132, 62, 124)
     }
 }
 
@@ -87,8 +95,8 @@ class KeyBox(
     private var quiet = false
 
     init {
-        setTextColor(Color.rgb(236, 238, 233))
-        setHintTextColor(Color.rgb(152, 162, 166))
+        setTextColor(Color.rgb(241, 243, 252))
+        setHintTextColor(Color.rgb(152, 164, 200))
         hint = "Type here"
         textSize = 17f
         background = null

@@ -1,47 +1,100 @@
+/* The PC is a screen on a desk: night while it is stopped, sunrise once phones can reach it. */
+@font-face { font-family: Alexandria; font-weight: 500; src: url(alexandria-500.ttf); }
+@font-face { font-family: Alexandria; font-weight: 600; src: url(alexandria-600.ttf); }
 :root {
   color-scheme: light dark;
-  --bg: light-dark(#f3f4f1, #14171a);
-  --card: light-dark(#ffffff, #1d2125);
-  --ink: light-dark(#1a1e21, #eceee9);
-  --soft: light-dark(#5b6468, #98a2a6);
-  --line: light-dark(#dcdfd9, #2e3439);
-  --go: light-dark(#0b6e5f, #5fd6bf);
-  --on-go: light-dark(#ffffff, #06231e);
+  --bg: light-dark(#eceff8, #0f1526);
+  --wall: light-dark(#dfe4f2, #161e35);
+  --card: light-dark(#ffffff, #1a2340);
+  --ink: light-dark(#141b33, #f1f3fc);
+  --soft: light-dark(#56607f, #98a4c8);
+  --line: light-dark(#d3d9ea, #2b3659);
+  --sun: #ffc24b;
+  --on-sun: #241703;
+  --live: light-dark(#a14a12, #ffc24b);
+  --bezel: light-dark(#1b2340, #2b3659);
   --bad: light-dark(#b3261e, #ff9a8f);
 }
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
-body { background: var(--bg); color: var(--ink); font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", sans-serif; padding: 28px; user-select: none; }
-header { margin-bottom: 24px; }
-h1 { font: 600 26px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-serif; overflow-wrap: anywhere; }
-h2 { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
-#state { color: var(--soft); }
-#state.on { color: var(--go); }
-section { display: flex; flex-direction: column; align-items: flex-start; }
-section p { color: var(--soft); margin-bottom: 18px; }
-button { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 9px 16px; cursor: pointer; }
-button:hover { border-color: var(--soft); }
-button:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
-button:disabled { opacity: .55; cursor: default; }
-.primary { background: var(--go); border-color: var(--go); color: var(--on-go); font-weight: 600; }
-.link { background: none; border: 0; padding: 0; color: var(--go); text-decoration: underline; }
-/* A QR code needs dark on light in both themes to scan reliably. */
-#qr { width: 100%; max-width: 300px; aspect-ratio: 1; background: #fff; border-radius: 12px; margin-bottom: 18px; align-self: center; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: none; min-height: 100vh; display: flex; flex-direction: column; }
+h1, h2, button { font-family: Alexandria, "Segoe UI", sans-serif; }
+
+#scene { background: var(--wall); padding: 26px 20px 0; border-bottom: 3px solid var(--line); overflow: hidden; }
+#desk { position: relative; width: 236px; margin: 0 auto; }
+#screen { position: relative; height: 146px; border: 7px solid var(--bezel); border-radius: 16px; overflow: hidden; color: #fff; background: linear-gradient(#0a1024, #212d57); transition: height .35s; }
+/* Drawn over the night, so that it can fade in. */
+#screen::before { content: ""; position: absolute; inset: 0; background: linear-gradient(#2a2a66 5%, #843e7c 45%, #ee6d59 74%, #ffc15a); opacity: 0; transition: opacity 1s; }
+#stars { position: absolute; width: 2px; height: 2px; border-radius: 1px; background: #cfd8f7; left: 24px; top: 84px; box-shadow: 34px -16px #cfd8f7, 78px 2px #8b98c4, 112px -48px #cfd8f7, 140px -12px #cfd8f7, 166px -58px #8b98c4, 182px -4px #cfd8f7; transition: opacity 1s; }
+#sun { position: absolute; left: 134px; bottom: 16px; width: 46px; height: 46px; border-radius: 50%; background: #ffe08a; box-shadow: 0 0 34px 10px #ffd06a99; transform: translateY(80px); transition: transform 1.3s cubic-bezier(.2,.8,.3,1); }
+#dunes { position: absolute; left: 0; bottom: 0; width: 100%; height: 44px; }
+#dunes path { fill: #141c3a; transition: fill 1s; }
+#dunes path + path { fill: #0b1126; }
+#title { position: absolute; inset: 14px 16px auto; }
+h1 { font-size: 19px; font-weight: 600; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+#state { font-size: 13px; color: #d9dff5; }
+#stand { display: block; width: 74px; height: 22px; margin: 0 auto; background: var(--bezel); clip-path: polygon(30% 0, 70% 0, 74% 78%, 100% 78%, 100% 100%, 0 100%, 0 78%, 26% 78%); }
+#scene.on #screen::before { opacity: 1; }
+#scene.on #stars { opacity: 0; }
+#scene.on #sun { transform: none; }
+#scene.on #dunes path { fill: #6a2c5e; }
+#scene.on #dunes path + path { fill: #3c1b48; }
+/* The code is where a phone would look for it: on the screen. Dark on light in both themes to scan reliably. */
+#qr { display: none; position: absolute; inset: 0; width: 100%; height: 100%; background: #fff; }
 #qr path { fill: #111; }
-#left { font-variant-numeric: tabular-nums; }
-ul { list-style: none; padding: 0; width: 100%; margin: 6px 0 18px; }
-li { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 8px; }
+#scene.pairing #desk { width: 306px; }
+#scene.pairing #screen { height: 306px; }
+#scene.pairing #qr { display: block; }
+
+#docked i { position: absolute; bottom: 0; width: 25px; height: 48px; border: 3px solid var(--bezel); border-radius: 7px; background: #212d57; }
+#docked i:nth-child(1) { right: -38px; }
+#docked i:nth-child(2) { left: -38px; }
+#docked i:nth-child(3) { right: -70px; }
+#docked i:nth-child(4) { left: -70px; }
+#docked i.lit { background: linear-gradient(#843e7c, #ee6d59 55%, #ffc15a); }
+#scene.pairing #docked { display: none; }
+
+main { flex: 1; padding: 22px 22px 8px; display: flex; flex-direction: column; gap: 22px; }
+h2 { font-size: 15px; font-weight: 600; line-height: 1.4; }
+p { color: var(--soft); }
+#none p, #off p, #pairing p { margin: 6px 0 16px; }
+#pairing { text-align: center; }
+#pairing b { color: var(--ink); font-variant-numeric: tabular-nums; }
+
+button { font-size: 13.5px; font-weight: 500; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; cursor: pointer; white-space: nowrap; }
+button:hover { border-color: var(--soft); }
+button:focus-visible { outline: 2px solid var(--live); outline-offset: 2px; }
+button:disabled { opacity: .55; cursor: default; }
+.primary { background: var(--sun); border-color: var(--sun); color: var(--on-sun); font-weight: 600; }
+.primary:hover { background: #ffd070; border-color: #ffd070; }
+.link { background: none; border: 0; padding: 0; color: var(--live); text-decoration: underline; }
+
+#update { display: flex; align-items: center; gap: 14px; background: var(--card); border: 1px solid var(--sun); border-radius: 14px; padding: 12px 12px 12px 16px; }
+#update p { flex: 1; min-width: 0; font-size: 13px; }
+#update b { display: block; color: var(--ink); font-size: 14px; font-weight: 600; }
+
+.head { display: flex; align-items: center; justify-content: space-between; }
+#outdated { margin-bottom: 14px; }
+#empty { margin-top: 10px; }
+ul { list-style: none; padding: 0; margin-top: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+ul:empty { display: none; }
+li { display: flex; align-items: center; gap: 12px; padding: 11px 10px 11px 16px; }
+li + li { border-top: 1px solid var(--line); }
 li div { flex: 1; min-width: 0; }
-li b { display: block; text-align: left; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li b { display: block; text-align: left; font-size: 14.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 li span { color: var(--soft); font-size: 13px; }
-li.connected span { color: var(--go); }
-#far { width: 100%; margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
-#far div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-#far h2 { margin: 0; }
-#far p { margin: 8px 0 0; }
-#farswitch { flex: none; width: 44px; height: 24px; padding: 0; border-radius: 12px; position: relative; }
-#farswitch::before { content: ""; position: absolute; inset: 3px auto 3px 3px; width: 16px; border-radius: 8px; background: var(--soft); transition: transform .15s; }
-#farswitch[aria-checked=true] { background: var(--go); border-color: var(--go); }
-#farswitch[aria-checked=true]::before { transform: translateX(20px); background: var(--on-go); }
-@media (prefers-reduced-motion: reduce) { #farswitch::before { transition: none; } }
-#error { color: var(--bad); margin-top: 16px; user-select: text; }
+li.connected span { color: var(--live); }
+li button { border-color: transparent; color: var(--soft); }
+li button.sure { color: var(--bad); border-color: currentColor; }
+
+#options { display: flex; flex-direction: column; gap: 18px; padding-top: 20px; border-top: 1px solid var(--line); }
+.option div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.option p { margin-top: 4px; font-size: 13px; padding-right: 60px; }
+.switch { flex: none; width: 46px; height: 26px; padding: 0; border-radius: 13px; position: relative; background: var(--line); }
+.switch::before { content: ""; position: absolute; inset: 3px auto 3px 3px; width: 18px; border-radius: 9px; background: light-dark(#fff, #98a4c8); transition: transform .18s; }
+.switch[aria-checked=true] { background: var(--sun); border-color: var(--sun); }
+.switch[aria-checked=true]::before { transform: translateX(20px); background: var(--on-sun); }
+#error { color: var(--bad); user-select: text; }
+#error:empty { display: none; }
+footer { padding: 0 22px 16px; color: var(--soft); font-size: 12px; }
+@media (prefers-reduced-motion: reduce) { * , *::before { transition: none !important; } }

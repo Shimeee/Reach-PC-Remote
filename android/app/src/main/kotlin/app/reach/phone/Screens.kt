@@ -46,6 +46,8 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -60,23 +62,34 @@ import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-val Ink = Color(0xFF14171A)
-val Card = Color(0xFF1D2125)
-val Line = Color(0xFF2E3439)
-val Paper = Color(0xFFECEEE9)
-val Soft = Color(0xFF98A2A6)
-val Go = Color(0xFF5FD6BF)
-private val OnGo = Color(0xFF06231E)
-val Amber = Color(0xFFFFC46B)
+val Ink = Color(0xFF0F1526)
+val Card = Color(0xFF1A2340)
+val Line = Color(0xFF2B3659)
+val Paper = Color(0xFFF1F3FC)
+val Soft = Color(0xFF98A4C8)
+val Go = Color(0xFFFFC24B)
+private val OnGo = Color(0xFF241703)
+val Amber = Color(0xFFFF9A8F)
+val Lit = Color(0xFF34395F)
+val Raised = Color(0xFF28345C)
+
+/** Also has the Arabic letters, for the names of PCs. */
+val Brand = FontFamily(Font(R.font.alexandria_500, FontWeight.Medium), Font(R.font.alexandria_600, FontWeight.SemiBold))
 
 @Composable
 fun ReachApp(r: Remote) {
     val colors = darkColorScheme(
         primary = Go, onPrimary = OnGo, background = Ink, onBackground = Paper, surface = Ink, onSurface = Paper,
         onSurfaceVariant = Soft, surfaceContainer = Card, surfaceContainerHigh = Card, outline = Line,
-        secondaryContainer = Color(0xFF24463F), onSecondaryContainer = Go,
+        secondaryContainer = Lit, onSecondaryContainer = Go,
     )
-    MaterialTheme(colors) {
+    val type = Typography().run {
+        copy(
+            headlineSmall = headlineSmall.copy(fontFamily = Brand, fontWeight = FontWeight.SemiBold, fontSize = 21.sp),
+            labelLarge = labelLarge.copy(fontFamily = Brand, fontWeight = FontWeight.Medium),
+        )
+    }
+    MaterialTheme(colors, typography = type) {
         // Left click must stay on the left, also on a phone set to Arabic.
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr, LocalContentColor provides Paper) {
             Box(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
@@ -110,7 +123,7 @@ fun ReachApp(r: Remote) {
 @Composable
 private fun Notice(r: Remote) {
     r.notice?.let {
-        Text(it, Modifier.fillMaxWidth().padding(top = 20.dp), color = Color(0xFFFFC46B), fontSize = 15.sp)
+        Text(it, Modifier.fillMaxWidth().padding(top = 20.dp), color = Amber, fontSize = 15.sp)
     }
 }
 
@@ -118,8 +131,10 @@ private fun Notice(r: Remote) {
 private fun PairScreen(r: Remote) {
     val context = LocalContext.current
     val scan = rememberLauncherForActivityResult(ScanContract()) { it.contents?.let(r::pair) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), Arrangement.Center) {
-        Text("Pair with your PC", fontSize = 30.sp, fontWeight = FontWeight.SemiBold)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), Arrangement.Center) {
+        NewVersion()
+        Desk("Reach", if (r.pairing) "Pairing…" else "No PC yet", if (r.pairing) .6f else 0f)
+        Text("Pair with your PC", Modifier.padding(top = 28.dp), fontFamily = Brand, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
         Text(
             "On the PC, open Reach and choose Pair a phone. Then scan the code it shows.",
             Modifier.padding(top = 10.dp, bottom = 28.dp), color = Soft, fontSize = 16.sp, lineHeight = 24.sp,
@@ -131,7 +146,7 @@ private fun PairScreen(r: Remote) {
                         .setPrompt("Point at the code on the PC").setBeepEnabled(false).setOrientationLocked(false),
                 )
             },
-            Modifier.fillMaxWidth().height(54.dp), enabled = !r.pairing, shape = RoundedCornerShape(12.dp),
+            Modifier.fillMaxWidth().height(58.dp), enabled = !r.pairing, shape = RoundedCornerShape(18.dp),
         ) { Text(if (r.pairing) "Pairing…" else "Scan the code", fontSize = 17.sp) }
         TextButton(
             {
@@ -149,43 +164,74 @@ private fun HomeScreen(r: Remote) {
     val pc = r.pc ?: return
     val busy = r.link != Link.Off
     var forget by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), Arrangement.Center) {
-        Text(pc.name, fontSize = 30.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(
-            when (r.link) {
-                Link.Trying -> "Connecting…"
-                Link.Waking -> "Turning on. This can take a minute or two."
-                else -> "Not connected"
-            },
-            Modifier.padding(top = 6.dp, bottom = 28.dp), color = if (busy) Go else Soft, fontSize = 16.sp,
-        )
-        if (busy) {
-            LinearProgressIndicator(Modifier.fillMaxWidth(), trackColor = Card)
-            Wide("Stop", Modifier.padding(top = 24.dp)) { r.disconnect() }
-        } else {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), Arrangement.Center) {
+        if (!busy) NewVersion()
+        val (state, day) = when (r.link) {
+            Link.Trying -> "Connecting…" to .8f
+            Link.Waking -> "Turning on. This can take a minute or two." to .4f
+            else -> "Not connected" to 0f
+        }
+        Desk(pc.name, state, day, if (busy) null else r::connect)
+        Spacer(Modifier.height(24.dp))
+        if (busy) Wide("Stop") { r.disconnect() } else {
             Button(
-                { r.connect() }, Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(12.dp),
-            ) { Text("Connect", fontSize = 17.sp) }
-            Wide("Turn on the PC", Modifier.padding(top = 10.dp)) { r.wake() }
-            Wide("Files", Modifier.padding(top = 10.dp)) { r.showFiles(true) }
+                { r.connect() }, Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(18.dp),
+            ) { Text("Connect", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
+            val cast = castStarter()
+            Row(Modifier.fillMaxWidth().padding(top = 10.dp).height(IntrinsicSize.Min), Arrangement.spacedBy(10.dp)) {
+                val m = Modifier.weight(1f).fillMaxHeight()
+                Tile(R.drawable.ic_power, "Turn on\nthe PC", m) { r.wake() }
+                Tile(R.drawable.ic_folder, "Files on\nthe PC", m) { r.showFiles(true) }
+                Tile(R.drawable.ic_screen, "Show phone\non the PC", m, Casting.state != Casting.State.Off) { cast() }
+            }
             CastPart(pc.name)
             Notice(r)
-            Text("Pointer speed", Modifier.padding(top = 36.dp), color = Soft)
-            Slider(r.speed, r::changeSpeed, valueRange = 0.4f..2.5f, modifier = Modifier.semantics { contentDescription = "Pointer speed" })
-            Text("Picture quality", Modifier.padding(top = 12.dp, bottom = 8.dp), color = Soft)
-            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp)) {
-                Quality.entries.forEach { q ->
-                    val on = q == r.quality
-                    Surface(
-                        { r.changeQuality(q) }, Modifier.weight(1f).height(44.dp).semantics { selected = on },
-                        shape = RoundedCornerShape(10.dp), color = if (on) Color(0xFF24463F) else Card, contentColor = if (on) Go else Paper,
-                    ) { Box(contentAlignment = Alignment.Center) { Text(q.label, fontSize = 14.sp, maxLines = 1) } }
+            Column(Modifier.fillMaxWidth().padding(top = 24.dp).clip(RoundedCornerShape(20.dp)).background(Card).padding(18.dp, 16.dp)) {
+                Text("Pointer speed", color = Soft, fontSize = 14.sp)
+                Slider(r.speed, r::changeSpeed, valueRange = 0.4f..2.5f, modifier = Modifier.semantics { contentDescription = "Pointer speed" })
+                Text("Picture quality", Modifier.padding(top = 8.dp, bottom = 8.dp), color = Soft, fontSize = 14.sp)
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink).padding(4.dp), Arrangement.spacedBy(4.dp)) {
+                    Quality.entries.forEach { q ->
+                        val on = q == r.quality
+                        Surface(
+                            { r.changeQuality(q) }, Modifier.weight(1f).height(44.dp).semantics { selected = on },
+                            shape = RoundedCornerShape(10.dp), color = if (on) Raised else Color.Transparent, contentColor = if (on) Go else Soft,
+                        ) { Box(contentAlignment = Alignment.Center) { Text(q.label, fontFamily = Brand, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1) } }
+                    }
                 }
             }
-            TextButton({ forget = true }, Modifier.padding(top = 12.dp)) { Text("Forget this PC", color = Soft) }
+            TextButton({ forget = true }, Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp)) { Text("Forget this PC", color = Soft) }
         }
     }
     if (forget) Confirm("Forget ${pc.name}?", "To use it again you will need to scan a new code.", "Forget", { forget = false }) { r.forget() }
+}
+
+@Composable
+private fun Tile(@DrawableRes icon: Int, label: String, modifier: Modifier, on: Boolean = false, onClick: () -> Unit) = Surface(
+    onClick, modifier, shape = RoundedCornerShape(18.dp), color = if (on) Lit else Card, contentColor = if (on) Go else Paper,
+) {
+    Column(Modifier.padding(14.dp, 14.dp, 6.dp, 12.dp), Arrangement.spacedBy(10.dp)) {
+        androidx.compose.material3.Icon(painterResource(icon), null, tint = Go)
+        Text(label, fontFamily = Brand, fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 19.sp)
+    }
+}
+
+/** Appears when a newer version is on GitHub. */
+@Composable
+private fun NewVersion() {
+    val v = News.version ?: return
+    val context = LocalContext.current
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 20.dp).clip(RoundedCornerShape(18.dp)).background(Card)
+            .border(1.dp, Go, RoundedCornerShape(18.dp)).padding(16.dp, 12.dp, 12.dp, 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+            Text("Reach $v is out", fontFamily = Brand, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Text("Open the download to install it.", color = Soft, fontSize = 13.sp, lineHeight = 18.sp)
+        }
+        Button({ News.open(context) }, shape = RoundedCornerShape(12.dp)) { Text("Update") }
+    }
 }
 
 /** Starts showing this phone on the PC, or stops it. */
@@ -203,15 +249,14 @@ private fun castStarter(): () -> Unit {
     }
 }
 
+/** What the phone is showing on the PC right now. */
 @Composable
 private fun CastPart(pcName: String) {
     val cast = castStarter()
     val context = LocalContext.current
     var how by remember { mutableStateOf(false) }
     val state = Casting.state
-    if (state == Casting.State.Off) {
-        Wide("Show this phone on the PC", Modifier.padding(top = 10.dp)) { cast() }
-    } else Column(Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).padding(16.dp)) {
+    if (state != Casting.State.Off) Column(Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Card).padding(16.dp)) {
         Text(if (state == Casting.State.On) "Showing this phone on $pcName" else "Connecting to $pcName…", color = Go, fontSize = 16.sp)
         Text(
             if (Hands.live != null) "The PC's mouse and keyboard work here. You can leave this app."
@@ -220,7 +265,7 @@ private fun CastPart(pcName: String) {
         )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Choice("Stop", false) { cast() }
-            if (Hands.live == null) Choice("Allow control", false) { how = true }
+            if (Hands.AVAILABLE && Hands.live == null) Choice("Allow control", false) { how = true }
         }
     }
     Casting.notice?.let { Text(it, Modifier.fillMaxWidth().padding(top = 20.dp), color = Amber, fontSize = 15.sp) }
@@ -248,7 +293,7 @@ private fun Context.open(what: String, data: Uri? = null) {
 
 @Composable
 private fun Wide(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) = OutlinedButton(
-    onClick, modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(12.dp),
+    onClick, modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(18.dp),
     border = androidx.compose.foundation.BorderStroke(1.dp, Line),
 ) { Text(text, color = Paper, fontSize = 17.sp) }
 
@@ -318,7 +363,7 @@ private fun RemoteScreen(r: Remote) {
                             LaunchedEffect(it) { delay(6000); r.notice = null }
                             Text(
                                 it, Modifier.align(Alignment.TopCenter).padding(12.dp).clip(RoundedCornerShape(10.dp)).background(Card).padding(14.dp, 10.dp),
-                                color = Color(0xFFFFC46B), fontSize = 14.sp,
+                                color = Amber, fontSize = 14.sp,
                             )
                         }
                     }
@@ -337,12 +382,12 @@ private fun RemoteScreen(r: Remote) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(R.drawable.ic_back, "Disconnect") { r.disconnect() }
                     Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
-                        Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(r.pc?.name.orEmpty(), fontFamily = Brand, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(r.notice ?: r.planned?.let { plannedText(it) } ?: when (r.away) {
                             null -> "Connected"
                             Way.Direct -> "From outside home"
                             Way.Relay -> "From outside, slow line"
-                        }, color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
+                        }, color = if (r.notice == null) Go else Amber, fontSize = 13.sp, lineHeight = 17.sp)
                     }
                     soundIcon()
                     screenIcon()
@@ -351,9 +396,9 @@ private fun RemoteScreen(r: Remote) {
                 }
                 if (r.watch) PcScreen(r, Modifier.fillMaxWidth().padding(bottom = 10.dp).aspectRatio(r.aspect)) { box?.reset() }
                 Pad(r, Modifier.fillMaxWidth().weight(1f)) { box?.reset() }
-                Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(8.dp)) {
-                    MouseButton("Left click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
-                    MouseButton("Right click", Modifier.weight(1f)) { if (it) box?.reset(); r.button("right", it) }
+                Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), Arrangement.spacedBy(4.dp)) {
+                    MouseButton("Left click", RoundedCornerShape(18.dp, 6.dp, 6.dp, 18.dp), Modifier.weight(1f)) { if (it) box?.reset(); r.button("left", it) }
+                    MouseButton("Right click", RoundedCornerShape(6.dp, 18.dp, 18.dp, 6.dp), Modifier.weight(1f)) { if (it) box?.reset(); r.button("right", it) }
                 }
             }
 
@@ -470,8 +515,8 @@ private fun MediaPanel(r: Remote, close: () -> Unit) {
     val none = remember { MutableInteractionSource() }
     Box(Modifier.fillMaxSize().clickable(none, null, onClickLabel = "Close", onClick = close), Alignment.BottomCenter) {
         Column(
-            Modifier.padding(12.dp).widthIn(max = 520.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp))
-                .background(Color(0xFF24292E)).clickable(remember { MutableInteractionSource() }, null) {}
+            Modifier.padding(12.dp).widthIn(max = 520.dp).fillMaxWidth().clip(RoundedCornerShape(26.dp))
+                .background(Color(0xFF1E2849)).clickable(remember { MutableInteractionSource() }, null) {}
                 .verticalScroll(rememberScrollState()).padding(16.dp),
         ) {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly) {
@@ -515,14 +560,14 @@ private fun MediaPanel(r: Remote, close: () -> Unit) {
 @Composable
 private fun Toggle(on: Boolean, label: String, change: (Boolean) -> Unit) = Switch(
     on, change, Modifier.semantics { contentDescription = label },
-    colors = SwitchDefaults.colors(uncheckedThumbColor = Paper, uncheckedTrackColor = Color(0xFF3A4147), uncheckedBorderColor = Soft),
+    colors = SwitchDefaults.colors(uncheckedThumbColor = Paper, uncheckedTrackColor = Line, uncheckedBorderColor = Soft),
 )
 
 @Composable
 private fun Choice(label: String, on: Boolean, onClick: () -> Unit) = Surface(
-    onClick, Modifier.height(44.dp).semantics { selected = on }, shape = RoundedCornerShape(10.dp),
-    color = if (on) Color(0xFF24463F) else Color(0xFF30363B), contentColor = if (on) Go else Paper,
-) { Box(Modifier.padding(horizontal = 14.dp), Alignment.Center) { Text(label, fontSize = 14.sp, maxLines = 1) } }
+    onClick, Modifier.height(44.dp).semantics { selected = on }, shape = RoundedCornerShape(14.dp),
+    color = if (on) Lit else Raised, contentColor = if (on) Go else Paper,
+) { Box(Modifier.padding(horizontal = 14.dp), Alignment.Center) { Text(label, fontFamily = Brand, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1) } }
 
 /** Hides the clock and navigation bars while [on]. */
 @Composable
@@ -564,8 +609,7 @@ private fun Modifier.fingers(key: Any?, touch: (List<Touchpad.Finger>, Long) -> 
 private fun Pad(r: Remote, modifier: Modifier, before: () -> Unit) {
     var view by remember { mutableStateOf<TouchpadView?>(null) }
     val first by rememberUpdatedState(before)
-    val shape = RoundedCornerShape(18.dp)
-    Box(modifier.padding(horizontal = 12.dp).clip(shape).background(Card).border(1.dp, Line, shape)) {
+    Box(modifier.padding(horizontal = 12.dp).clip(RoundedCornerShape(24.dp)).background(Card)) {
         AndroidView(
             factory = { c ->
                 TouchpadView(c, object : Touchpad.Out {
@@ -610,17 +654,16 @@ private fun PcScreen(r: Remote, modifier: Modifier, before: () -> Unit) {
 
 @Composable
 fun Icon(@DrawableRes id: Int, label: String, on: Boolean = false, onClick: () -> Unit) = IconButton(
-    onClick, Modifier.size(48.dp).clip(CircleShape).background(if (on) Color(0xFF24463F) else Color.Transparent),
+    onClick, Modifier.size(48.dp).clip(CircleShape).background(if (on) Lit else Color.Transparent),
 ) { androidx.compose.material3.Icon(painterResource(id), label, tint = if (on) Go else Paper) }
 
 /** A real button: down when touched, up when released, so it can hold while the other hand moves. */
 @Composable
-private fun MouseButton(label: String, modifier: Modifier, press: (Boolean) -> Unit) {
+private fun MouseButton(label: String, shape: RoundedCornerShape, modifier: Modifier, press: (Boolean) -> Unit) {
     var down by remember { mutableStateOf(false) }
     val now by rememberUpdatedState(press)
     Box(
-        modifier.height(52.dp).clip(RoundedCornerShape(12.dp)).background(if (down) Color(0xFF24463F) else Card)
-            .border(1.dp, if (down) Go else Line, RoundedCornerShape(12.dp))
+        modifier.height(56.dp).clip(shape).background(if (down) Go else Card)
             .semantics { role = Role.Button; onClick(label) { now(true); now(false); true } }
             .pointerInput(Unit) {
                 awaitEachGesture {
@@ -631,7 +674,7 @@ private fun MouseButton(label: String, modifier: Modifier, press: (Boolean) -> U
                 }
             },
         Alignment.Center,
-    ) { Text(label, color = if (down) Go else Soft, fontSize = 14.sp) }
+    ) { Text(label, color = if (down) OnGo else Soft, fontFamily = Brand, fontWeight = FontWeight.Medium, fontSize = 13.sp) }
 }
 
 private val modKeys = listOf("ctrl" to "Ctrl", "alt" to "Alt", "shift" to "Shift", "win" to "Win")
@@ -652,6 +695,6 @@ private fun Keys(r: Remote, before: () -> Unit) = Row(
 
 @Composable
 private fun Cap(label: String, on: Boolean, onClick: () -> Unit) = Surface(
-    onClick, Modifier.height(44.dp).widthIn(min = 48.dp), shape = RoundedCornerShape(10.dp),
+    onClick, Modifier.height(44.dp).widthIn(min = 48.dp), shape = RoundedCornerShape(14.dp),
     color = if (on) Go else Card, contentColor = if (on) OnGo else Paper,
 ) { Box(Modifier.padding(horizontal = 12.dp), Alignment.Center) { Text(label, fontSize = 15.sp) } }

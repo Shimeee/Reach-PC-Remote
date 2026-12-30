@@ -20,6 +20,7 @@ for (const p of packages) {
     texts.set(t, [...(texts.get(t) ?? []), who]);
   }
 }
+texts.set(readFileSync(join(import.meta.dirname, '../ui/alexandria-license.txt'), 'utf8').replace(/\r\n/g, '\n').trim(), ['Alexandria, the font (OFL-1.1)']);
 const line = '='.repeat(78);
 console.log(`Reach contains software written by others. Their licenses follow.
 

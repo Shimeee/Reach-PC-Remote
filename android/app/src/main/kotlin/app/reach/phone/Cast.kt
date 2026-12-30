@@ -216,7 +216,7 @@ class CastService : Service() {
         private fun write(b: ByteArray) = synchronized(s) { s.outputStream.write(b) }
         private fun say(o: JSONObject) = write(frame(o))
 
-        fun control() = say(JSONObject().put("t", "control").put("on", Hands.live != null).put("typing", Build.VERSION.SDK_INT >= 33))
+        fun control() = say(JSONObject().put("t", "control").put("on", Hands.live != null).put("can", Hands.AVAILABLE).put("typing", Build.VERSION.SDK_INT >= 33))
 
         fun bye() {
             runCatching {

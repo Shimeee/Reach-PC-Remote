@@ -20,6 +20,15 @@ class LogicTest {
     private fun f(id: Int, x: Int, y: Int) = Finger(id, x.toFloat(), y.toFloat())
     private fun seen() = log.distinct()
 
+    @Test fun newerVersions() {
+        assertTrue(News.newer("0.7.1", "0.7.0"))
+        assertTrue(News.newer("0.10.0", "0.9.9"))
+        assertTrue(News.newer("v1.0", "0.9.9"))
+        assertTrue(!News.newer("0.7.0", "0.7.0"))
+        assertTrue(!News.newer("0.6.9", "0.7.0"))
+        assertTrue(!News.newer("soon", "0.7.0"))
+    }
+
     @Test fun tapsClick() {
         pad.update(listOf(f(0, 10, 10)), 0)
         pad.update(listOf(f(0, 12, 11)), 40)

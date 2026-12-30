@@ -11,10 +11,25 @@ function paint(s) {
   $('on').hidden = s.state !== 'on' || !!pairing;
   $('name').textContent = s.pc?.name ?? 'Reach';
   const here = (s.phones ?? []).filter(p => p.connected).length;
-  $('state').className = s.state;
+  $('scene').className = pairing ? 'pairing' : s.state;
   $('state').textContent = { none: 'Not set up yet', off: 'Not running' }[s.state]
-    ?? (here ? `${here} phone${here > 1 ? 's' : ''} connected` : 'Ready');
+    ?? (here ? `${here} phone${here > 1 ? 's' : ''} connected` : 'Ready for your phone');
   $('outdated').hidden = !s.outdated;
+  $('stopped').hidden = !s.stopped;
+  $('silent').hidden = !!s.stopped;
+
+  $('auto').hidden = s.auto == null;
+  $('options').hidden = !!pairing || (s.auto == null && !s.far);
+  $('version').textContent = s.app ? `Reach ${s.app}` : '';
+  $('update').hidden = !s.update || !!pairing;
+  if (s.update && !busy) {
+    $('newname').textContent = `Reach ${s.update} is out`;
+    $('newtext').textContent = 'Your phones stay paired.';
+  }
+  $('autoswitch').setAttribute('aria-checked', String(!!s.auto));
+  $('autotext').textContent = s.auto
+    ? 'On. Your phones can reach this PC whenever it is on, also at the sign-in screen.'
+    : "Off. After a restart, your phones can't connect until you open Reach here. Quit in the tray menu stops it.";
 
   if (pairing) {
     const { size, path } = pairing.qr;
@@ -34,6 +49,11 @@ function paint(s) {
   if ($('phones').dataset.sig !== sig) {
     $('phones').dataset.sig = sig;
     $('phones').replaceChildren(...(s.phones ?? []).map(row));
+    $('docked').replaceChildren(...(s.phones ?? []).slice(0, 4).map(p => {
+      const i = document.createElement('i');
+      i.className = p.connected ? 'lit' : '';
+      return i;
+    }));
   }
   $('empty').hidden = !!s.phones?.length;
 
@@ -66,7 +86,8 @@ function row(p) {
     if (!sure) {
       sure = true;
       b.textContent = 'Remove?';
-      setTimeout(() => { sure = false; b.textContent = 'Remove'; }, 3000);
+      b.className = 'sure';
+      setTimeout(() => { sure = false; b.textContent = 'Remove'; b.className = ''; }, 3000);
       return;
     }
     act(() => invoke('remove', { id: p.id }));
@@ -88,8 +109,10 @@ async function act(f) {
 
 document.addEventListener('click', e => {
   const what = e.target.dataset?.do;
-  if (what === 'setup' || what === 'pair') act(() => invoke(what));
+  if (what === 'setup' || what === 'pair' || what === 'start' || what === 'update') act(() => invoke(what));
   if (what === 'far') act(() => invoke('far', { on: !last.far.on }));
+  if (what === 'update') $('newtext').textContent = 'Downloading… Windows then asks for your approval.';
+  if (what === 'auto') act(() => invoke('auto', { on: !last.auto }));
   if (what === 'copy') navigator.clipboard.writeText(last.pairing.code)
     .then(() => { e.target.textContent = 'Copied'; setTimeout(() => (e.target.textContent = 'Copy the code as text'), 2000); });
 });

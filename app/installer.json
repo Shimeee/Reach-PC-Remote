@@ -1,0 +1,27 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "Shimeee",
+    "copyright": "MIT License",
+    "shortDescription": "Control this PC from your Android phone",
+    "resources": {
+      "../target/release/reach-host.exe": "reach-host.exe",
+      "../LICENSE": "LICENSE.txt",
+      "../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "installer.nsh"
+      }
+    },
+    "createUpdaterArtifacts": true
+  }
+}

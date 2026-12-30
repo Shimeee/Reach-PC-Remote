@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hands_summary">Use this phone from the PC</string>
+    <string name="hands_about">Lets the mouse and keyboard of your PC touch and type on this phone, only while you are showing its screen there. Reach does not read your screen through this.</string>
+</resources>

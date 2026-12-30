@@ -35,7 +35,12 @@ fn main() {
         ["user"] => user::run(None),
         ["user", "--dev", dir] => user::run(Some(dir)),
         ["install"] => setup::install(),
-        ["uninstall"] => setup::uninstall(),
+        // Keeps the paired phones, for an update or a later installation.
+        ["uninstall"] => setup::uninstall(false),
+        ["uninstall", "--all"] => setup::uninstall(true),
+        ["stop"] => setup::stop(),
+        ["auto", "on"] => setup::auto(true),
+        ["auto", "off"] => setup::auto(false),
         ["pair"] => local::request(local::PIPE, r#"{"cmd":"pair"}"#).map(|r| println!("{r}")),
         ["far", "on"] => local::request(local::PIPE, r#"{"cmd":"far","on":true}"#).map(|r| println!("{r}")),
         ["far", "off"] => local::request(local::PIPE, r#"{"cmd":"far","on":false}"#).map(|r| println!("{r}")),
@@ -44,7 +49,7 @@ fn main() {
             local::request(local::DEV_PIPE, r#"{"cmd":"pair"}"#).map(|r| println!("{r}"))
         }
         _ => {
-            eprintln!("usage: reach-host install | uninstall | pair | far on | far off | status");
+            eprintln!("usage: reach-host install | uninstall [--all] | stop | auto on | auto off | pair | far on | far off | status");
             std::process::exit(2);
         }
     };
