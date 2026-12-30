@@ -103,7 +103,7 @@ fn main() {
             if service::state().is_some_and(|s| !s.running) {
                 let _ = service::start();
             }
-            if !std::env::args().any(|a| a == HIDDEN) {
+            if update::just_happened(app.handle()) || !std::env::args().any(|a| a == HIDDEN) {
                 show(app.handle());
             }
             Ok(())

@@ -1,6 +1,7 @@
 //! Newer versions come from the project's releases on GitHub. The installer has to
 //! carry our signature, so nobody else's file gets run, wherever it came from.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -66,5 +67,22 @@ pub async fn update(app: AppHandle) -> Result<(), String> {
     if crate::dev() {
         return Err(format!("test: {} bytes with a good signature", file.len()));
     }
+    if let Some(note) = note(&app) {
+        let _ = std::fs::create_dir_all(note.parent().unwrap_or(&note));
+        let _ = std::fs::write(note, &u.version);
+    }
     u.install(file).map_err(|e| format!("The update could not be started: {e}"))
+}
+
+fn note(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("updating-to"))
+}
+
+/// Whether this is the first start after pressing Update. The installer opens the new
+/// version the way the old one was, so without a window if Windows had started that.
+pub fn just_happened(app: &AppHandle) -> bool {
+    let Some(note) = note(app) else { return false };
+    let to = std::fs::read_to_string(&note).unwrap_or_default();
+    let _ = std::fs::remove_file(note);
+    to == env!("CARGO_PKG_VERSION")
 }
