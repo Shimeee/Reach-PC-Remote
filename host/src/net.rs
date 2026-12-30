@@ -87,7 +87,9 @@ fn provider() -> rustls::crypto::CryptoProvider {
 
 impl Shared {
     fn keep_awake(&self) {
-        let how = if !lock(&self.connected).is_empty() {
+        // Held until it is sent, so that the newest state is also the last one said.
+        let connected = lock(&self.connected);
+        let how = if !connected.is_empty() {
             power::Awake::Screen
         } else if self.transfers.load(SeqCst) > 0 {
             power::Awake::System
@@ -431,7 +433,7 @@ async fn files(mut stream: Stream, id: &str, s: &Shared) -> Result<()> {
     };
     let receive = async {
         loop {
-            let (kind, body) = timeout(Duration::from_secs(60), read_frame(&mut from, 1 << 20)).await??;
+            let (kind, body) = timeout(Duration::from_secs(40), read_frame(&mut from, 1 << 20)).await??;
             helper.to.send(frame(kind, &[&body])).await?;
         }
     };

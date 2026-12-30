@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::ManuallyDrop;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -298,10 +298,34 @@ fn part_name(id: &str) -> Result<String> {
     Ok(format!("reach-{id}.part"))
 }
 
+/// Opens the part so that nobody else can write to it. After the network hung, the
+/// helper of the lost connection may still have it, and what waited in the network
+/// still arrives there. The agent ends such a connection after 40 seconds of silence.
+fn alone(part: &Path, line: &mut Line) -> Result<File> {
+    let since = std::time::Instant::now();
+    let mut told = 0;
+    loop {
+        let f = OpenOptions::new().create(true).append(true).share_mode(FILE_SHARE_READ.0).open(part);
+        match f {
+            Err(e) if e.raw_os_error() == Some(32) => {}
+            f => return Ok(f?),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        if since.elapsed() > Duration::from_secs(30) {
+            // Not an answer the phone would give up on: it calls again.
+            std::process::exit(1);
+        }
+        if since.elapsed().as_secs() / 5 > told {
+            told += 1;
+            line.say(&json!({"t": "pong"}))?;
+        }
+    }
+}
+
 fn put(dir: &Path, name: &str, size: i64, id: &str, line: &mut Line) -> Result<Option<Value>> {
     let part = dir.join(part_name(id)?);
     clean(dir);
-    let mut f = OpenOptions::new().create(true).append(true).open(&part)?;
+    let mut f = alone(&part, line)?;
     let mut have = f.metadata()?.len();
     if size >= 0 && have > size as u64 {
         f.set_len(0)?;
@@ -340,7 +364,8 @@ fn put(dir: &Path, name: &str, size: i64, id: &str, line: &mut Line) -> Result<O
                     sync.join().map_err(|_| io::Error::other("sync"))?
                 })?;
                 drop(f);
-                if m["size"].as_u64() != Some(have) {
+                let real = fs::metadata(&part)?.len();
+                if m["size"].as_u64() != Some(have) || real != have {
                     let _ = fs::remove_file(&part);
                     return Err(Why("changed").into());
                 }

@@ -92,6 +92,19 @@ main(async () => {
   check('but not when the file changed', (await get(join(top, 'cut.bin'), { from: 5e6, m: half.m - 10 })).why === 'changed');
   check('a wrong size is refused', (await put('short.bin', small, { last: { t: 'end', size: 99 } })).why === 'changed');
   check('a cancelled upload is dropped', (await put('no.bin', small, { last: { t: 'drop' } })).t === 'dropped');
+
+  // Wi-Fi hangs: the phone starts again while the PC still holds the old line, and
+  // what waited in the network arrives late.
+  const oid = id(), old = await line();
+  old.send(js({ t: 'put', name: 'late.bin', size: part.length, id: oid })); await old.next();
+  for (let i = 0; i < 4e6; i += 65536) old.send(frame(30, part.subarray(i, Math.min(4e6, i + 65536))));
+  await sleep(300);
+  const fresh = put('late.bin', part, { id: oid });
+  await sleep(300);
+  for (let i = 4e6; i < 5e6; i += 65536) old.send(frame(30, part.subarray(i, Math.min(5e6, i + 65536))));
+  await sleep(300); old.end();
+  const late = await fresh;
+  check(`an old connection cannot spoil the file (${late.t} from ${(late.have / 1e6).toFixed(1)} MB)`, late.t === 'saved' && sha(readFileSync(join(root, 'late.bin'))) === sha(part));
   check('no parts are left behind', !readdirSync(root).some(n => n.endsWith('.part')) && !existsSync(join(root, 'short.bin')));
 
   // Takes 5 GB only on paper.
