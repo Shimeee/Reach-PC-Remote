@@ -86,6 +86,8 @@ main(async () => {
     again.send(js({ t: 'bye' }));
     check('the window closes when the phone stops', await Promise.race([p.closed.then(() => true), sleep(4000)]));
 
+    // The old window needs a moment to go.
+    await sleep(700);
     const third = await cast(), q = await w.page();
     await until(() => q.run('typeof stats === "object" && document.title === "My phone"'));
     await q.run('invoke("phone_close")').catch(() => {});

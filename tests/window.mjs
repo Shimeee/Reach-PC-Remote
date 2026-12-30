@@ -33,7 +33,7 @@ async function connect(url) {
   const ws = new WebSocket(url), wait = new Map(), errors = [];
   let n = 0;
   await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
-  const closed = new Promise(r => (ws.onclose = r));
+  const closed = new Promise(r => (ws.onclose = () => { r(); for (const w of wait.values()) w({ result: { exceptionDetails: { exception: { description: 'the window closed' } } } }); }));
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
     if (m.id) { wait.get(m.id)?.(m); wait.delete(m.id); }

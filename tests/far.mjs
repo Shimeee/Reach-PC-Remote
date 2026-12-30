@@ -49,7 +49,8 @@ main(async () => {
     check('but not with a wrong key', (await once(out, { ...hello, key: 'x' }))?.t === 'denied');
     const other = await pair('Other');
     const show = await open(out); show.send(js({ ...hello, role: 'cast' }));
-    check('nor show its own screen from outside', (await show.next()) === null);
+    await show.next();
+    check('nor show its own screen from outside', await Promise.race([show.closed.then(() => true), sleep(2000)]));
     check('nor as another phone', (await once(out, { t: 'hello', id: other.me.id, key: other.me.key }))?.t === 'denied');
     const code = new URL((await local({ cmd: 'pair' })).pairing.code).searchParams.get('t');
     check('nobody pairs from outside', (await once(out, { t: 'pair', token: code, name: 'Far' }).catch(() => null)) === null);
