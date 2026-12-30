@@ -237,6 +237,8 @@ class LogicTest {
         assertEquals(1920 to 886, Casting.fit(2340, 1080))
         assertEquals(720 to 1280, Casting.fit(720, 1280))
         assertEquals(720 to 1280, Casting.fit(721, 1281))
+        assertEquals(880 to 1920, Casting.fit(1080, 2340, 16, 16))
+        assertEquals(1920 to 880, Casting.fit(2340, 1080, 16, 16))
     }
 
     @Test fun aSwipeStaysAwayFromTheEdges() {

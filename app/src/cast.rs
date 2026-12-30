@@ -140,23 +140,20 @@ async fn next(from: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<Vec<u8>
 }
 
 fn open(app: &AppHandle) -> tauri::Result<()> {
-    let w = match app.get_webview_window(LABEL) {
-        Some(w) => w,
-        None => WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("phone.html".into()))
-            .title("Phone")
-            .inner_size(400.0, 780.0)
-            .min_inner_size(260.0, 260.0)
-            .center()
-            .focused(!crate::dev())
-            .build()?,
-    };
-    // Tests must not take the keyboard away from whoever works here.
-    if crate::dev() {
+    // Still there after a lost connection: it stays as it is, even minimized,
+    // and does not take the keyboard from another program.
+    if app.get_webview_window(LABEL).is_some() {
         return Ok(());
     }
-    w.unminimize()?;
-    w.show()?;
-    w.set_focus()
+    let w = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("phone.html".into()))
+        .title("Phone")
+        .inner_size(400.0, 780.0)
+        .min_inner_size(260.0, 260.0)
+        .center()
+        .focused(!crate::dev())
+        .build()?;
+    // Nor do tests take it from whoever works here.
+    if crate::dev() { Ok(()) } else { w.set_focus() }
 }
 
 /// The page is ready for frames.

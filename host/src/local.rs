@@ -82,10 +82,12 @@ async fn talk(pipe: NamedPipeServer, s: &Shared) {
         return;
     }
     // A phone's screen and the control over it are only for whoever sits here.
-    if s.mode.dev || at_the_console(HANDLE(pipe.get_ref().as_raw_handle())) {
-        if let Err(e) = cast::window(pipe, s).await {
-            log(LOG, &format!("cast: {e:#}"));
-        }
+    if !at_the_console(HANDLE(pipe.get_ref().as_raw_handle())) {
+        // It asks again every few seconds.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| log(LOG, "cast: a window outside the session on the monitor was refused"));
+    } else if let Err(e) = cast::window(pipe, s).await {
+        log(LOG, &format!("cast: {e:#}"));
     }
 }
 

@@ -61,10 +61,11 @@ object Casting {
         if (state != State.Off) c.startService(Intent(c, CastService::class.java).setAction(CastService.STOP))
     }
 
-    /** The picture is as sharp as a window on a monitor needs, and its sides are even. */
-    fun fit(width: Int, height: Int, longest: Int = 1920): Pair<Int, Int> {
+    /** The picture is as sharp as a window on a monitor needs. Its sides are multiples of [stepX] and [stepY]. */
+    fun fit(width: Int, height: Int, stepX: Int = 2, stepY: Int = 2, longest: Int = 1920): Pair<Int, Int> {
         val by = minOf(1.0, longest.toDouble() / maxOf(width, height))
-        return (width * by / 2).toInt() * 2 to (height * by / 2).toInt() * 2
+        fun side(v: Int, step: Int) = maxOf(1, (v * by / step).toInt()) * step
+        return side(width, stepX) to side(height, stepY)
     }
 }
 
@@ -76,6 +77,8 @@ class CastService : Service() {
     @Volatile private var line: Line? = null
     /** Lives as long as the permission: Android allows only one for each yes. */
     private var display: VirtualDisplay? = null
+    /** This phone's encoder accepts only the simplest settings. */
+    private var plain = false
 
     override fun onBind(i: Intent?) = null
 
@@ -174,7 +177,9 @@ class CastService : Service() {
                     },
                 )
                 why is WrongPc -> return end("Another device answered at your PC's address.")
-                why !is IOException -> return end("This phone could not record its screen.")
+                // An encoder may also fail only once it runs.
+                why !is IOException && !plain -> plain = true
+                why !is IOException -> return end("This phone could not record its screen. ($why)")
                 now() > until -> return end("The PC is not answering.")
             }
             main.post { if (!over) Casting.state = Casting.State.Connecting }
@@ -278,12 +283,23 @@ class CastService : Service() {
             while (true) {
                 val real = Point().also { @Suppress("DEPRECATION") screen.getRealSize(it) }
                 say(JSONObject().put("t", "size").put("width", real.x).put("height", real.y))
-                val (w, h) = Casting.fit(real.x, real.y)
-                val codec = encoder(w, h)
+                val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                 var surface: Surface? = null
                 try {
-                    surface = codec.createInputSurface()
-                    codec.start()
+                    val (w, h) = if (plain) Casting.fit(real.x, real.y, 16, 16)
+                    else codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities.let {
+                        Casting.fit(real.x, real.y, maxOf(2, it.widthAlignment), maxOf(2, it.heightAlignment))
+                    }
+                    try {
+                        codec.configure(format(w, h), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        surface = codec.createInputSurface()
+                        codec.start()
+                    } catch (e: Exception) {
+                        // Some encoders refuse a wish instead of ignoring it.
+                        if (plain) throw e
+                        plain = true
+                        continue
+                    }
                     aim(p, w, h, surface)
                     drain(codec) {
                         val now = Point().also { @Suppress("DEPRECATION") screen.getRealSize(it) }
@@ -348,27 +364,17 @@ class CastService : Service() {
             }
         }
 
-        private fun encoder(w: Int, h: Int): MediaCodec {
-            val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3600)
-                // Sharpens a screen that stopped moving.
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                if (Build.VERSION.SDK_INT >= 26) setInteger(MediaFormat.KEY_LATENCY, 1)
-                if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            try {
-                codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            } catch (e: Exception) {
-                codec.release()
-                throw e
-            }
-            return codec
+        private fun format(w: Int, h: Int) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, if (plain) 30 else 60)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3600)
+            if (plain) return@apply
+            // Sharpens a screen that stopped moving.
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_LATENCY, 1)
+            if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
         }
     }
 
