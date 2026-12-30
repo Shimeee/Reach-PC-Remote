@@ -93,6 +93,24 @@ class LogicTest {
         assertNull(PairCode.parse("reach://pair?v=1&a=1.1.1.1&p=1&f=short&t=x"))
     }
 
+    @Test fun rememberingThePc() {
+        val pc = Pc("i", "k", "PC", 47820, "f", listOf("10.0.0.2"), listOf("AA"), FarAddress("ab", "https://r/"))
+        assertEquals(pc, Pc.of(org.json.JSONObject(pc.json().toString())))
+        val near = pc.copy(far = null)
+        assertEquals(near, Pc.of(org.json.JSONObject(near.json().toString())))
+        assertNull(Pc.far(org.json.JSONObject("{\"far\":null}")))
+    }
+
+    @Test fun samplesAreCutIntoEqualPieces() {
+        val got = mutableListOf<ByteArray>()
+        val p = Pieces { got += it }
+        val all = ByteArray(1920 * 2 + 100) { it.toByte() }
+        p.add(java.nio.ByteBuffer.wrap(all, 0, 1000))
+        p.add(java.nio.ByteBuffer.wrap(all, 1000, all.size - 1000))
+        assertEquals(listOf(1921, 1921), got.map { it.size })
+        assertArrayEquals(all.copyOf(3840), got[0].copyOfRange(1, 1921) + got[1].copyOfRange(1, 1921))
+    }
+
     @Test fun frames() {
         assertArrayEquals(byteArrayOf(0, 0, 0, 5, 2, -1, -7, 1, 44), Session.pair(MOVE_FRAME, -7, 300))
     }

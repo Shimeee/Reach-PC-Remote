@@ -401,3 +401,32 @@ impl Pace {
         (want != now).then_some(want)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_way_is_not_a_crowded_one() {
+        let ms = Duration::from_millis;
+        let mut t = Trips::default();
+        assert!(t.in_flight(30) == IN_FLIGHT && !t.crowded());
+        [9, 12, 30].iter().for_each(|n| t.add(ms(*n)));
+        assert!(t.in_flight(60) == IN_FLIGHT && !t.crowded());
+
+        let mut t = Trips::default();
+        [150, 170, 190].iter().for_each(|n| t.add(ms(*n)));
+        assert!(!t.crowded());
+        // 100 ms more than at home hold three more frames at 30 a second.
+        assert_eq!(t.in_flight(30), IN_FLIGHT + 3);
+        t.add(ms(240));
+        assert!(t.crowded());
+        // Another network: the old distance is forgotten in time.
+        t.since = Instant::now() - Duration::from_secs(11);
+        t.add(ms(400));
+        assert!(t.crowded());
+        t.since = Instant::now() - Duration::from_secs(11);
+        t.add(ms(400));
+        assert!(!t.crowded());
+    }
+}

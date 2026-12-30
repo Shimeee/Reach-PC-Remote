@@ -273,8 +273,8 @@ private fun RemoteScreen(r: Remote) {
                         Text(r.pc?.name.orEmpty(), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(r.notice ?: r.planned?.let { plannedText(it) } ?: when (r.away) {
                             null -> "Connected"
-                            Way.Direct -> "Connected from outside"
-                            Way.Relay -> "Connected from outside, over a slow relay"
+                            Way.Direct -> "From outside home"
+                            Way.Relay -> "From outside, slow line"
                         }, color = if (r.notice == null) Go else Color(0xFFFFC46B), fontSize = 13.sp, lineHeight = 17.sp)
                     }
                     soundIcon()

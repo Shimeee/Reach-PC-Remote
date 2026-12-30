@@ -27,9 +27,12 @@ use crate::util::log;
 
 const ALPN: &[u8] = b"reach/1";
 /// The public relays pass about 400 kbit/s. Above that everything queues up for
-/// seconds, clicks included, so files stay below it, and lower still beside a picture.
-const SLOW_FILES: f64 = 35_000.0;
-const SLOWER_FILES: f64 = 8_000.0;
+/// seconds, clicks included. So files get what the picture and the sound leave
+/// of this many bytes a second, but at least the smaller number.
+const RELAY: usize = 40_000;
+const RELAY_LEAST: usize = 8_000;
+pub const PICTURE: usize = 28_000;
+pub const SOUND: usize = 14_000;
 
 /// What a phone is connected through: the home network or the tunnel.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {
@@ -70,16 +73,16 @@ pub struct Tunnel {
     conn: Connection,
     /// The phone's public key, proven by the handshake.
     pub phone: String,
-    /// Pictures and sound on their way.
+    /// Bytes a second that pictures and sound need on a relay.
     live: AtomicUsize,
 }
 
 /// Counts as live until dropped.
-pub struct Live(Arc<Tunnel>);
+pub struct Live(Arc<Tunnel>, usize);
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.0.live.fetch_sub(1, SeqCst);
+        self.0.live.fetch_sub(self.1, SeqCst);
     }
 }
 
@@ -89,9 +92,9 @@ impl Tunnel {
         !self.conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
     }
 
-    pub fn live(self: &Arc<Self>) -> Live {
-        self.live.fetch_add(1, SeqCst);
-        Live(self.clone())
+    pub fn live(self: &Arc<Self>, need: usize) -> Live {
+        self.live.fetch_add(need, SeqCst);
+        Live(self.clone(), need)
     }
 
     /// Finding the direct way takes a moment; a picture made for the relay
@@ -119,8 +122,8 @@ impl Tunnel {
         if !self.relayed() {
             return Duration::ZERO;
         }
-        let rate = if self.live.load(SeqCst) > 0 { SLOWER_FILES } else { SLOW_FILES };
-        Duration::from_secs_f64(n as f64 / rate)
+        let rate = RELAY.saturating_sub(self.live.load(SeqCst)).max(RELAY_LEAST);
+        Duration::from_secs_f64(n as f64 / rate as f64)
     }
 }
 

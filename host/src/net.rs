@@ -193,7 +193,7 @@ pub async fn serve(
         }
         Ok(Ok(Some((stream, id, Role::Sound { aac })))) => {
             stream.get_ref().0.rank(2);
-            let _live = via.map(|t| t.live());
+            let _live = via.map(|t| t.live(far::SOUND));
             let out = audio::start(shared.mode.dev, aac);
             if let Err(e) = pump(stream, &id, &shared, out, |_, _| Ok(())).await {
                 log(LOG, &format!("{from} sound: {e:#}"));
@@ -388,7 +388,7 @@ async fn show_screen(
         let _ = s.input.send(Event::Move(1, 0));
         let _ = s.input.send(Event::Move(-1, 0));
     }
-    let _live = via.map(|t| t.live());
+    let _live = via.map(|t| t.live(far::PICTURE));
     let relayed = match via {
         Some(t) => {
             t.settle().await;
